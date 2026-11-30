@@ -1,0 +1,258 @@
+package zeusdb
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/glycerine/rpc25519/tube"
+)
+
+func word(s string) *Value { return &Value{[]byte(s), 7} }
+func txPut(k, v string) Op { return Op{Put, k, word(v)} }
+func txGet(k string) Op    { return Op{Kind: Get, Key: k} }
+func testRoster(ids ...string) Roster {
+	v := Roster{View: tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 1}, Members: map[string]string{}}
+	for _, id := range ids {
+		v.Members[id] = id
+	}
+	return v
+}
+func cluster(ids ...string) []*machine {
+	cp := Checkpoint{testRoster(ids...), map[string]*Value{}}
+	var out []*machine
+	for _, id := range ids {
+		out = append(out, newMachine(id, cp, nil, func() bool { return true }))
+	}
+	return out
+}
+func submit(t *testing.T, m *machine, tx Transaction) *call {
+	t.Helper()
+	p, keys, ro, err := tx.prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &call{tx: p, keys: keys, readOnly: ro, result: make(chan callResult, 1)}
+	m.queue = append(m.queue, c)
+	m.progress()
+	return c
+}
+func drive(nodes []*machine) {
+	for _, src := range nodes {
+		src.progress()
+		for _, dst := range nodes {
+			if src != dst {
+				dst.receive(src.packet(dst.id))
+			}
+		}
+	}
+}
+func complete(t *testing.T, nodes []*machine, c *call) Result {
+	t.Helper()
+	for range 120 {
+		select {
+		case got := <-c.result:
+			if got.err != nil {
+				t.Fatal(got.err)
+			}
+			return got.res
+		default:
+			drive(nodes)
+		}
+	}
+	t.Fatal("transaction did not complete")
+	return Result{}
+}
+func TestTransactions(t *testing.T) {
+	ms := cluster("a", "b", "c")
+	out := complete(t, ms, submit(t, ms[1], Transaction{txPut("x", "1"), txGet("x"), txPut("y", "2")}))
+	if !out.Applied || out.Before[0] != nil || !equal(out.Before[1], word("1")) {
+		t.Fatal(out)
+	}
+	bad := complete(t, ms, submit(t, ms[2], Transaction{txPut("x", "lost"), {Check, "y", &Value{[]byte("2"), 8}}, txPut("z", "lost")}))
+	if bad.Applied || len(bad.Before) != 2 {
+		t.Fatal(bad)
+	}
+	out = complete(t, ms, submit(t, ms[0], Transaction{txGet("x"), txGet("y"), txGet("z")}))
+	if !equal(out.Before[0], word("1")) || !equal(out.Before[1], word("2")) || out.Before[2] != nil {
+		t.Fatal(out)
+	}
+	complete(t, ms, submit(t, ms[1], Transaction{txPut("empty", ""), {Kind: Delete, Key: "x"}}))
+	out = complete(t, ms, submit(t, ms[2], Transaction{txGet("x"), txGet("empty")}))
+	if out.Before[0] != nil || !equal(out.Before[1], word("")) {
+		t.Fatal(out)
+	}
+	for _, tx := range []Transaction{nil, {{Kind: Kind(255)}}, {{Kind: Put}}, {{Get, "x", word("bogus")}}} {
+		if _, _, _, err := tx.prepare(); err == nil {
+			t.Fatal("invalid program accepted", tx)
+		}
+	}
+}
+func TestPipelinedCommitAndStalePackets(t *testing.T) {
+	ms := cluster("a", "b", "c")
+	a, b, c := ms[0], ms[1], ms[2]
+	one := submit(t, a, Transaction{txPut("x", "1"), txPut("y", "1")})
+	inv := a.packet("b")
+	b.receive(inv)
+	b.receive(inv)
+	two := submit(t, a, Transaction{txGet("x"), txPut("y", "2")})
+	if len(a.slots) != 2 || a.val[a.id] != 0 || b.readable([]string{"x", "y"}) {
+		t.Fatal("early publication or serialization of independent pipeline slots")
+	}
+	b.receive(a.packet("b"))
+	ack := b.packet("a")
+	a.receive(ack)
+	old := ack
+	old.View.CzarLeaseEpoch--
+	old.From = "c"
+	a.receive(old)
+	if a.val["a"] != 0 {
+		t.Fatal("counted a stale ACK")
+	}
+	inv.To = "c"
+	c.receive(inv)
+	a.receive(c.packet("a"))
+	if a.val["a"] != 1 {
+		t.Fatal(a.val)
+	}
+	b.receive(a.packet("b"))
+	if b.readable([]string{"y"}) {
+		t.Fatal("old validation exposed younger value")
+	}
+	if got := complete(t, ms, one); !got.Applied {
+		t.Fatal(got)
+	}
+	if got := complete(t, ms, two); !equal(got.Before[0], word("1")) {
+		t.Fatal(got)
+	}
+	for range 6 {
+		drive(ms)
+	}
+	if len(a.slots) != 0 || len(b.journal["a"]) != 0 {
+		t.Fatal("finished slots retained")
+	}
+}
+func TestReaderGetsReservedTurn(t *testing.T) {
+	ms := cluster("a", "b")
+	writer := submit(t, ms[0], Transaction{txPut("x", "first")})
+	ms[1].receive(ms[0].packet("b"))
+	reader := submit(t, ms[1], Transaction{txGet("x")})
+	if reader.ticket == 0 {
+		t.Fatal("invalid read did not enter ownership queue")
+	}
+	for range 100 {
+		submit(t, ms[0], Transaction{txPut("x", "next")})
+		drive(ms)
+		select {
+		case got := <-reader.result:
+			if got.err != nil || !got.res.Applied {
+				t.Fatal(got)
+			}
+			complete(t, ms, writer)
+			return
+		default:
+		}
+	}
+	t.Fatal("reader starved under sustained writer arrivals")
+}
+func TestCrashDisk(t *testing.T) {
+	const child = "ZEUSDB_CRASH_TEST_DIR"
+	if dir := os.Getenv(child); dir != "" {
+		d, err := openStore("a", dir, "c", "t", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp := Checkpoint{testRoster("a", "b"), map[string]*Value{}}
+		if err = d.install("a", cp); err != nil {
+			t.Fatal(err)
+		}
+		if err = d.accept(Slot{"a", 1, 0, []Change{{"x", word("both")}, {"y", word("both")}}}); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(83) // lose the process before any ACK, VAL or clean close
+	}
+	dir := t.TempDir()
+	command := exec.Command(os.Args[0], "-test.run=^TestCrashDisk$")
+	command.Env = append(os.Environ(), child+"="+dir)
+	output, err := command.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 83 {
+		t.Fatalf("child %v: %s", err, output)
+	}
+	d, err := openStore("fresh", dir, "c", "t", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	snap, err := d.snapshot()
+	if err != nil || snap.Seen["a"] != 1 || len(snap.Pending) != 1 {
+		t.Fatal(snap, err)
+	}
+	keys, err := recoverCut(nil, []Snapshot{{Available: true, Uninstalled: true}, snap})
+	if err != nil || !equal(keys["x"], word("both")) || !equal(keys["y"], word("both")) {
+		t.Fatal(keys, err)
+	}
+	if err := d.validate("a", 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = d.snapshot()
+	if err != nil || len(snap.Pending) != 0 || len(snap.Keys) != 2 {
+		t.Fatal(snap, err)
+	}
+	if _, err := openStore("other", dir, "c", "t", false); err == nil {
+		t.Fatal("opened database twice")
+	}
+	if _, err := separateDataDir(filepath.Join(dir, "raft", "child"), filepath.Join(dir, "raft")); err == nil {
+		t.Fatal("overlapped Tube database")
+	}
+}
+func TestUnionOfSurvivorPrefixes(t *testing.T) {
+	mk := func(o, k string) Snapshot {
+		v := word(o)
+		return Snapshot{Available: true, Keys: map[string]*Value{k: v}, Seen: map[string]uint64{o: 1}, Pending: []Slot{{o, 1, 0, []Change{{k, v}}}}}
+	}
+	a, b := mk("a", "x"), mk("b", "y")
+	for _, order := range [][]Snapshot{{a, b}, {b, a}} {
+		got, err := recoverCut(nil, order)
+		if err != nil || !maps.EqualFunc(got, map[string]*Value{"x": word("a"), "y": word("b")}, equal) {
+			t.Fatal(got, err)
+		}
+	}
+	b.Pending = nil
+	if _, err := recoverCut(nil, []Snapshot{a, b}); err == nil {
+		t.Fatal("missing tail accepted")
+	}
+}
+func TestRecheckLeaseAndCopyInput(t *testing.T) {
+	m := cluster("a")[0]
+	live := true
+	m.leased = func() bool { return live }
+	v := word("before")
+	c := submit(t, m, Transaction{{Put, "x", v}})
+	copy(v.Bytes, []byte("after!"))
+	live = false
+	m.progress()
+	select {
+	case <-c.result:
+		t.Fatal("answered under expired lease")
+	default:
+	}
+	m.abort(ErrUnavailable)
+	if got := <-c.result; !errors.Is(got.err, ErrOutcomeUnknown) {
+		t.Fatal(got)
+	}
+	if !bytes.Equal(m.keys["x"].Bytes, []byte("before")) {
+		t.Fatal("caller changed durable proposal")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s := &Service{events: make(chan func()), done: make(chan struct{})}
+	if _, err := s.Transact(ctx, Transaction{txGet("x")}); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

@@ -1,0 +1,298 @@
+package zeusdb
+
+import (
+	"context"
+
+	"errors"
+	"sync"
+	"time"
+
+	rpc "github.com/glycerine/rpc25519"
+)
+
+// A member's application peer shares the Tube client's rpc25519 server.
+// Naming the service for the Tube incarnation binds both ends even if a
+// server address is reused. Each direction reuses its own outbound circuit.
+const servicePrefix = "zeusdb-"
+
+const (
+	exchangeOp = iota + 1
+	snapshotOp
+	replyOp
+	unavailableOp
+)
+const circuitTimeout = time.Second
+
+type circuitPeer struct {
+	svc    *Service
+	local  *rpc.LocalPeer
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	links  map[string]*peerLink
+}
+
+type peerLink struct {
+	ready   chan struct{} // closed once the dial has either installed ckt or failed
+	ckt     *rpc.Circuit
+	err     error
+	waiting sync.Map // request token -> chan *rpc.Fragment
+}
+
+func startCircuitPeer(s *Service) (*circuitPeer, error) {
+	node := s.member.TubeClient()
+	ctx, cancel := context.WithCancel(node.MyPeer.Ctx)
+	p := &circuitPeer{svc: s, ctx: ctx, cancel: cancel, links: make(map[string]*peerLink)}
+	service := servicePrefix + s.id
+	api := node.Srv.PeerAPI
+	if err := api.RegisterPeerServiceFunc(service, p.serve); err != nil {
+		cancel()
+		return nil, err
+	}
+	local, err := api.StartLocalPeer(ctx, service, "", nil, node.MyPeer.PeerName, true)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	p.local = local
+	return p, nil
+}
+
+func (p *circuitPeer) close() {
+	p.cancel()
+	p.local.Close()
+}
+
+func (p *circuitPeer) serve(local *rpc.LocalPeer, ctx context.Context, incoming <-chan *rpc.Circuit) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.ctx.Done():
+			return p.ctx.Err()
+		case <-local.Halt.ReqStop.Chan:
+			return ErrUnavailable
+		case c := <-incoming:
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer c.Close(nil)
+				for {
+					select {
+					case f := <-c.Reads:
+						if f == nil || !p.receive(c, f) {
+							return
+						}
+					case <-c.Errors:
+						return
+					case <-c.Halt.ReqStop.Chan:
+						return
+					case <-ctx.Done():
+						return
+					case <-local.Halt.ReqStop.Chan:
+						return
+					case <-p.ctx.Done():
+						return
+					}
+				}
+			}()
+		}
+	}
+}
+
+func sendFragment(c *rpc.Circuit, op int, token string, payload []byte) error {
+	f := c.LpbFrom.NewFragment()
+	f.FragOp, f.FragSubject, f.Payload = op, token, payload
+	_, err := c.SendOneWay(f, circuitTimeout, 0)
+	return err
+}
+
+func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if addr == "" || p.ctx.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	p.mu.Lock()
+	l := p.links[id]
+	if l != nil {
+		p.mu.Unlock()
+		select {
+		case <-l.ready:
+			return l, l.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.ctx.Done():
+			return nil, ErrUnavailable
+		}
+	}
+	l = &peerLink{ready: make(chan struct{})}
+	p.links[id] = l
+	p.mu.Unlock()
+
+	// Register the outbound circuit with the connection's send loop. When
+	// Tube closes an auto-client, that loop retires its circuits as well.
+	wait := circuitTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline))
+	}
+	if wait <= 0 {
+		l.err = context.DeadlineExceeded
+	} else {
+		l.ckt, _, _, _, l.err = p.local.PeerAPI.StartRemotePeerAndGetCircuit(p.local, "zeusdb", "", nil,
+			servicePrefix+id, "", addr, wait, true, nil, true)
+	}
+	if l.err != nil {
+		p.forget(id, l)
+	} else {
+		go p.readReplies(id, l)
+	}
+	close(l.ready)
+	return l, l.err
+}
+
+func (p *circuitPeer) forget(id string, l *peerLink) {
+	p.mu.Lock()
+	if p.links[id] == l {
+		delete(p.links, id)
+	}
+	p.mu.Unlock()
+}
+
+func (p *circuitPeer) readReplies(id string, l *peerLink) {
+	c := l.ckt
+	defer p.forget(id, l)
+	defer c.Close(nil)
+	for {
+		select {
+		case f := <-c.Reads:
+			if f == nil {
+				return
+			}
+			if f.FromPeerServiceName != servicePrefix+id || f.ToPeerServiceName != p.local.PeerServiceName {
+				continue
+			}
+			if ch, ok := l.waiting.LoadAndDelete(f.FragSubject); ok {
+				ch.(chan *rpc.Fragment) <- f
+			}
+		case <-c.Errors:
+			return
+		case <-c.Halt.ReqStop.Chan:
+			return
+		case <-p.ctx.Done():
+			return
+		}
+	}
+}
+
+func (p *circuitPeer) request(ctx context.Context, addr, id string, op int, payload []byte) (*rpc.Fragment, error) {
+	ctx, cancel := context.WithTimeout(ctx, circuitTimeout)
+	defer cancel()
+	l, err := p.link(ctx, id, addr)
+	if err != nil {
+		return nil, err
+	}
+	token := rpc.NewCallID("")
+	ch := make(chan *rpc.Fragment, 1)
+	l.waiting.Store(token, ch)
+	defer l.waiting.Delete(token)
+	if err := sendFragment(l.ckt, op, token, payload); err != nil {
+		p.forget(id, l)
+		l.ckt.Close(err)
+		return nil, err
+	}
+	select {
+	case f := <-ch:
+		return f, nil
+	case <-ctx.Done():
+		// A missing remote circuit can silently discard fragments even if
+		// the underlying link accepts writes. Retry on a fresh circuit.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			p.forget(id, l)
+			l.ckt.Close(ctx.Err())
+		}
+		return nil, ctx.Err()
+	case <-l.ckt.Halt.ReqStop.Chan:
+		p.forget(id, l)
+		return nil, ErrUnavailable
+	case <-p.ctx.Done():
+		return nil, ErrUnavailable
+	}
+}
+
+func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
+	if f.FragOp == 0 {
+		return true
+	}
+	s := p.svc
+	if f.ToPeerServiceName != servicePrefix+s.id || f.FromPeerServiceName != c.RemoteServiceName {
+		return false
+	}
+	var out any
+	switch f.FragOp {
+	case exchangeOp:
+		var in Packet
+		if decode(f.Payload, &in) != nil || c.RemoteServiceName != servicePrefix+in.From || in.To != s.id {
+			return false
+		}
+		if err := s.onLoop(p.ctx, func() {
+			if s.leased() && s.m.roster.View.VersionEqual(&in.View) && s.m.roster.Members[in.From] != "" {
+				s.m.receive(in)
+				if s.leased() {
+					out = s.m.packet(in.From)
+				}
+			}
+		}); err != nil {
+			return false
+		}
+	case snapshotOp:
+		var v Roster
+		if decode(f.Payload, &v) != nil {
+			return false
+		}
+		if err := s.onLoop(p.ctx, func() {
+			if s.observed == nil {
+				return
+			}
+			for id := range s.observed.Members {
+				if c.RemoteServiceName == servicePrefix+id {
+					if snap, e := s.witness(v); e == nil {
+						out = snap
+					}
+					break
+				}
+			}
+		}); err != nil {
+			return false
+		}
+	default:
+		return false
+	}
+	if out == nil {
+		return sendFragment(c, unavailableOp, f.FragSubject, nil) == nil
+	}
+	b, err := encode(out)
+	return err == nil && sendFragment(c, replyOp, f.FragSubject, b) == nil
+}
+func (p *circuitPeer) rpc(ctx context.Context, id, addr string, op int, in, out any) error {
+	b, err := encode(in)
+	if err != nil {
+		return err
+	}
+	f, err := p.request(ctx, addr, id, op, b)
+	if err != nil {
+		return err
+	}
+	if f.FragOp != replyOp {
+		return ErrUnavailable
+	}
+	return decode(f.Payload, out)
+}
+func (p *circuitPeer) snapshot(ctx context.Context, id, addr string, v Roster) (Snapshot, error) {
+	var out Snapshot
+	err := p.rpc(ctx, id, addr, snapshotOp, v, &out)
+	return out, err
+}
