@@ -237,3 +237,25 @@ theorem fenced {serve activate reader installer drift grant cap : Int}
     (barrier : cap + drift ≤ installer) : serve < activate := by omega
 
 end Hermes
+
+namespace Hermes
+
+/-- Embed the Go (round, incarnation) pair in Nat by the incarnation's
+    zero-based rank in the sorted roster. Zero is the activation tag.
+    This supplies the owner namespace and bounded increment used by
+    the safety and admission proofs. -/
+theorem allocate_tag {size round old rank : Nat} (oldRank : old < size)
+    (newRank : rank < size) :
+    let prev := round*size + old
+    let next := (round+1)*size + rank
+    prev < next ∧ next ≤ prev + 2*size ∧ next % size = rank := by
+  dsimp only
+  constructor
+  · rw [Nat.add_mul,Nat.one_mul]
+    omega
+  constructor
+  · rw [Nat.add_mul,Nat.one_mul]
+    omega
+  · simp [Nat.add_mod,Nat.mod_eq_of_lt newRank]
+
+end Hermes

@@ -55,7 +55,7 @@ Use the scenario seed discipline of ../fuzz102_test.go and the client invocation
 | Artifact | Claim and boundary |
 | --- | --- |
 | `proof/Replica.lean` | The first full certificate pins one payload at all members. Stale packets stutter or preserve the sequential history. The donor at handoff contains the published prefix and at most one extra pending command per key. |
-| `proof/History.lean` | `linearizable` constructs a legal atomic execution with the same invocation/response sequence for every finite modeled trace, including repeated activations with growing or shrinking memberships. The register permits a deterministic transformation, CAS success and failure, deduplicated updates, and local reads. |
+| `proof/History.lean` | `linearizable` constructs a legal atomic execution with the same invocation/response sequence for every finite modeled trace, including repeated activations with growing or shrinking memberships. The register permits a deterministic transformation, CAS success and failure, deduplicated updates, and local reads. `network_linearizable` also permits the reply to be buffered across later invocations and view changes before it reaches the client. |
 | `proof/O3.lean` | Self-votes follow installation. Direct and early broadcast ACKs preserve evidence. `publish_refines` maps follower publication into the same client-history simulation. Old envelopes survive activation while collected votes reset. |
 | `proof/Progress.lean`, `proof/Admission.lean` | A persistent invalidation reaches voters under fair loss. Repeated ACK deliveries and local timer ticks produce a readable tip. `rmw_live` establishes a cached reply and a successful transport opportunity for a pending update. `eventually_replied` applies to a read by taking its eligibility predicate to be true. |
 | `proof/Hermes.tla` | Two updates and a read compete. The monitor checks the observed result and the sequential prefix. Separate actions model issuer grants, local installation, crash, loss of replies, sealed donor offers and activation. One configuration replaces an incarnation. The second reuses the same voter identities across the view change. |
@@ -66,6 +66,14 @@ Lean treats Tube's single-winner activation CAS and reliable membership as depen
 Progress requires eventual membership stability, a usable Tube quorum, a recoverable source-view witness, renewed operating leases, fair local scheduling and eventual delivery of retried messages. A client keeps its invocation outstanding and retries the same ID across the admitted roster. IDs are unique per logical call per key. On a stabilized suffix, only finitely many tags have already been issued. The least-ID admission rule and per-key deduplication supply the finite predecessor bound. Permanent partitions can stop updates until membership changes. Losing all authoritative source replicas can require recovery from backup.
 
 The correspondence between models and Go is checked through shared transition rules, focused interleavings and external history tests. The Go binary, Tube internals, HTTP and storage libraries are outside the Lean trusted theorem. Each replica retains the whole per-key command history. INV carries it for replay and receipt reconstruction. This costs linear space and transmission size per invalidation as the history grows. Large checkpoints must fit the Tube value and transport limits. Compaction and incremental transfer would require new recovery proofs.
+
+## Historical regressions
+
+| Source | Executable check |
+| --- | --- |
+| [CORRECTIONS.md](../CORRECTIONS.md) | `TestEarlyVotesDoNotValidateMissingPayload` changes an equal INV payload and checks that the installed value survives. `TestDelayedVALAndStaleInv` checks the newer-INV response and rejection of stale validation. |
+| [critique.md](../critique.md) | `TestO3ContendingReadBeforeCoordinatorCommit` and `TestO3QueuedWriterStartsOnLastPeerACK` exercise reachable O3 decisions during conflicts. The stale-certificate mutation in `proof/check.sh` keeps the voter identities and reuses a round in a new view. TLC must find the bad history. |
+| [critique2.md](../critique2.md) | `TestCoordinatorCrashCuts` loses the origin at six points. `TestEarlyValidationReplay` discards VAL and ACK traffic while the origin stays alive. `TestTubeMembershipAndActivation` runs the real membership, checkpoint, lease and retry paths through a partition, competing increments and failover. |
 
 ## Running the revamp
 
@@ -78,6 +86,24 @@ SCEN0=0 SCEN_BATCH=4096 go test -run '^TestFaultSchedules$' -count=1 ./revamp
 go test -run '^$' -fuzz '^FuzzFaultSchedule$' -fuzztime=30s ./revamp
 ```
 
-For a running application, start one `tube.NewRMember(tablespace, cfg)` per replica, then call `revamp.Attach(ctx, member, transport, retryInterval)`. Start `Service.Run` and mount the service as an HTTP handler on the trusted peer listener. Supply `HTTPTransport.Endpoints` for the Tube member names and a client configured for that listener. Each new incarnation needs its own RMember. Submit requests with `Service.Do`. A lease-valid uncontended read returns locally. A writer starts by sending INV from its own replica, then disseminates an outstanding request to other members on timeout. The integration test in `tube_test.go` exercises these entry points through joins, czar loss and Raft leader failover.
+For a running application, start one `tube.NewRMember(tablespace, cfg)` per replica, then call `revamp.Attach(ctx, member, transport, retryInterval)`. Start `Service.Run` and mount the service as an HTTP handler on the trusted peer listener. Supply `HTTPTransport.Endpoints` for the Tube member names and a client configured for that listener. Each new incarnation needs its own RMember. Submit requests with `Service.Do`. A lease-valid uncontended read returns locally. A writer starts by sending INV from its own replica, then disseminates an outstanding request to other members on timeout. The integration test in `tube_test.go` exercises these entry points through joins, two simultaneous fetch-adds under a one-way partition, czar loss and Raft leader failover.
 
 A single failed scenario can be replayed by setting `SCEN0` to its seed and `SCEN_BATCH=1`. The simulator prints the event schedule with a failing history or drain timeout. Its independent Porcupine model consumes only invocation and response intervals and values. The service also has regression schedules that withhold all traffic to the coordinator and show a follower either returning a waiting read or issuing the next RMW on its last peer ACK.
+
+## Verification record · 30 November 2026
+
+Lean 4.34.1 accepted all five modules with warnings treated as errors. The axiom audit for the history, O3, fencing and progress theorems reported only standard Lean axioms (`propext`, `Quot.sound` and, for the temporal proofs, `Classical.choice`).
+
+TLC 2026.09.29.022038 completed exhaustive breadth-first and temporal checks for each of the following finite configurations.
+
+| Configuration | Distinct states | Search depth |
+| --- | ---: | ---: |
+| Hermes, old roster {1,2}, new roster {2,3}, crash and client-reply loss | 573,424 | 32 |
+| Hermes, retained roster {1,2} across a new view | 262,808 | 31 |
+| Packets, two peers and fair-loss retransmission | 1,286 | 20 |
+| Grant, independently delayed membership and grant events | 157,412 | 24 |
+| Fanout, two contending origins and one O3 follower | 51 | 8 |
+
+Four deliberately broken runs produced counterexamples. Accepting an untagged grant violated fencing, disabling retransmission violated liveness, and both self-only certification and cross-view ACK reuse violated the client-history invariant.
+
+Go 1.27.3 passed the race-enabled revamp suite with `synctest` and 91.0% statement coverage. The real Tube/czar integration scenario passed 15 repetitions. Scenario seeds 0 through 4,095 each ran 1,000 fault steps with five clients, followed by healing, draining and Porcupine history validation. A separate 30-second Go fuzz run executed 4,892 cases. The legacy Hermes tagged tests passed and the migrated member command compiled.

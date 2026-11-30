@@ -52,6 +52,51 @@ theorem limited_next {s t target h b} (st : InputStep (o := o) s t target)
       simpa [propose,replace,ne] using lim q old
   all_goals exact lim
 
+/-- Every finite execution prefix has a finite pool, even when the whole
+    infinite workload has unboundedly many distinct IDs. -/
+theorem finite_prefix {s t target h b} (st : InputStep (o := o) s t target)
+    (safe : Safe o s h) (lim : Limited s b) : ∃ k, Limited t k := by
+  rcases st.rule with ⟨i,p,x,_,gt,own,cap,miss,_,rfl⟩ | ⟨i,p,_,_,rfl⟩ |
+    ⟨i,_,rfl⟩ | ⟨i,_,rfl⟩ | rfl
+  · refine ⟨max b x,?_⟩
+    intro q known
+    rcases known with rfl | old
+    · obtain ⟨nd,ids,len⟩ := lim _ (safe.known i)
+      simp only [propose,replace,ite_true,eq_self,List.length_cons,Nat.add_mul,Nat.one_mul]
+      refine ⟨List.nodup_cons.mpr ⟨miss,nd⟩,?_,by omega⟩
+      intro j hj
+      rcases List.mem_cons.mp hj with eqn | rest
+      · omega
+      · have := ids j rest
+        omega
+    · have ne : q ≠ p := by
+        intro e
+        have := safe.ownerTip q old
+        rw [e,own] at this
+        omega
+      obtain ⟨nd,ids,cap⟩ := lim q old
+      simp [propose,replace,ne]
+      exact ⟨nd,fun j hj => Nat.le_trans (ids j hj) (Nat.le_max_left _ _),cap⟩
+  all_goals exact ⟨b,lim⟩
+
+theorem finite_tags {s : State (Fin n) Nat} (lim : Limited s b) :
+    ∃ cap, ∀ p, s.issued p → p ≤ cap := by
+  refine ⟨(b+1)*(2*n),?_⟩
+  intro p issued
+  obtain ⟨nd,ids,cap⟩ := lim p issued
+  have sub : s.image p ⊆ List.range (b+1) := by
+    intro x hx
+    exact List.mem_range.mpr (by have := ids x hx; omega)
+  have len := nd.length_le_of_subset sub
+  simp only [List.length_range] at len
+  exact Nat.le_trans cap (Nat.mul_le_mul_right _ len)
+
+theorem finite_boot (xs : List Nat) (b : Nat) (nd : xs.Nodup) (ids : ∀ x ∈ xs, x ≤ b) :
+    Limited (initial (N := Fin n) xs) b := by
+  intro p hp
+  have eqn : p=0 := hp
+  exact ⟨nd,ids,by simp [eqn]⟩
+
 /-- A waiting request reaches the committed history even with an infinite
     stream of competing clients. The pump condition expresses local
     scheduling of admission from Valid while that request remains
@@ -155,7 +200,6 @@ theorem rmw_live {o : Nat → Fin n} (r : Run n Nat) (peer : Fin n)
     (head : Nat → Nat) (x b : Nat) (safe : ∀ t, Safe o (r t) (head t))
     (steps : ∀ t, InputStep (o := o) (r t) (r (t+1)) x)
     (packets : ∀ t, PacketSchedule (fun u => r (t+u)))
-    (finitePast : ∀ t, ∃ cap, ∀ p, (r t).issued p → p ≤ cap)
     (prefixBound : Limited (r 0) b) (tb : x ≤ b)
     (pump : ∀ t p, (∀ u, t ≤ u → (r u).valid peer=true ∧ (r u).tip peer=p ∧
                       x ∉ (r u).image p) → ∃ u, t ≤ u ∧ p < (r (u+1)).tip peer)
@@ -164,6 +208,13 @@ theorem rmw_live {o : Nat → Fin n} (r : Run n Nat) (peer : Fin n)
     ∃ u i, client.exchange u i ∧ client.cached u i := by
   obtain ⟨t,hit⟩ := eventually_applied r peer head x b safe steps
     (by simpa using packets 0) prefixBound tb pump
+  have finite t : ∃ k, Limited (r t) k := by
+    induction t with
+    | zero => exact ⟨b,prefixBound⟩
+    | succ t ih =>
+      obtain ⟨k,lim⟩ := ih
+      exact finite_prefix (steps t) (safe t) lim
+  have finitePast t := finite_tags (finite t).choose_spec
   exact eventually_replied r peer head (fun u => underlying (steps u)) safe packets finitePast
     client ⟨t,fun u hu => prefixes t u hu hit⟩
 
