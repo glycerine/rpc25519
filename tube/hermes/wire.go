@@ -37,6 +37,13 @@ type Result struct {
 	Swapped bool   `zid:"1"`
 }
 
+// KeyState is the materialized payload of an accepted Hermes proposal.
+// Clock retains the assigned HLC even when the key has been deleted.
+type KeyState struct {
+	Value *Value   `zid:"0"`
+	Clock tube.HLC `zid:"1"`
+}
+
 // LogEntry records the origin-assigned version alongside the original command.
 // Replaying a receipt must never consult the clock.
 type LogEntry struct {

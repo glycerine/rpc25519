@@ -329,6 +329,7 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 		return Result{}, false, fmt.Errorf("request ID %d reused", q.ID)
 	}
 	if got, ok := c.answers[q.ID]; ok {
+		delete(c.answers, q.ID)
 		return got.clone(), true, nil
 	}
 	if q.Kind == Read {
@@ -345,12 +346,10 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 				}
 				got.Before = value
 			}
-			c.answers[q.ID] = got
 			return got.clone(), true, nil
 		}
 	} else if c.valid {
 		if got, ok := c.receipts[q.ID]; ok {
-			c.answers[q.ID] = got
 			return got.clone(), true, nil
 		}
 	}

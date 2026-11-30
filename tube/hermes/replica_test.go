@@ -223,6 +223,16 @@ func TestInputBoundaries(t *testing.T) {
 	}
 }
 
+func TestCompletedReadsReleaseReplies(t *testing.T) {
+	r := newFixture(t, "a").nodes["a"]
+	for id := range uint64(512) {
+		requireResult(t, r, Request{Key: "k", ID: id}, Result{})
+	}
+	if n := len(r.cell("k").answers); n != 0 {
+		t.Fatalf("retained %d completed read replies", n)
+	}
+}
+
 func TestRecordVersionAndOwnership(t *testing.T) {
 	r := newFixture(t, "a").nodes["a"]
 	perform := func(q Request) Result {

@@ -4,6 +4,8 @@ The unit of atomicity is one key, as in §3.6 of hermes.pdf. A client supplies a
 
 ## Data path
 
+In the original Hermes protocol, a coordinator that suspects a lost ACK retransmits its INV. A follower stranded in Invalid can replay that same write using its saved key, proposed value and original logical timestamp. For an increment the saved value is the computed sum. Replaying the INV therefore never adds the delta a second time. Sections 3.2, 3.4 and 3.6 of [the Hermes paper](hermes.pdf) describe this recovery. Returning an old client's original fetch-add result after subsequent writes was an additional API guarantee introduced by this Go implementation.
+
 Use the baseline Hermes local read, all-member invalidation, acknowledgment, validation and follower replay mechanisms. Any admitted member can coordinate an update. Run blind puts through the RMW path as unconditional replacements. This gives up the paper's non-conflicting blind-write optimization and its +2 version spacing. Every candidate is now a conditional successor of a particular committed parent. Enable O3 for every update, including CAS and unconditional replacement. The only decision evidence a replica consumes is its own state and messages from named members.
 
 1. From Valid at head H, an origin chooses timestamp (H.height + 1, origin incarnation), computes the command against H, installs the candidate Invalid and sends INV to everyone. Origin identity has a total order. A snapshot of the receipts is part of the logical value. A client retry with a receipt returns the recorded outcome. A replica issues at most one candidate at a given height in a view.
