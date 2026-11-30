@@ -46,15 +46,23 @@ func (q Request) equal(other Request) bool {
 		q.Expect.Equal(other.Expect) && q.Write.Equal(other.Write)
 }
 
+func (k Kind) isCAS() bool { return k == CAS || k == CAShlc }
+
 func (q *Request) prepare() error {
-	if q.Kind > FetchAdd {
+	if q.Kind > CAShlc {
 		return errors.New("invalid register command")
 	}
-	// The expected bytes and type identify the CAS operand, including on retries.
-	if q.Kind == CAS && q.Expect != nil {
-		q.Expect = &Value{Value: q.Expect.Value, Vtyp: q.Expect.Vtyp}
+	clockInputs := [2]*Value{q.Write, q.Expect}
+	if q.Kind.isCAS() && q.Expect != nil {
+		expect := *q.Expect
+		expect.Key = "" // Request.Key selects the register.
+		if q.Kind == CAS {
+			expect.Hlc = 0
+		}
+		q.Expect = &expect
+		clockInputs[1] = nil // A comparison operand does not advance the clock.
 	}
-	for _, v := range []*Value{q.Expect, q.Write} {
+	for _, v := range clockInputs {
 		if v != nil && v.Key != "" && v.Key != q.Key {
 			return fmt.Errorf("record key %q differs from request key %q", v.Key, q.Key)
 		}
@@ -74,12 +82,13 @@ func (q Request) matches(before *Value) bool {
 	if q.Expect == nil || before == nil {
 		return q.Expect == before
 	}
-	return q.Expect.Vtyp == before.Vtyp && bytes.Equal(q.Expect.Value, before.Value)
+	return q.Expect.Vtyp == before.Vtyp && (q.Kind != CAShlc || q.Expect.Hlc == before.Hlc) &&
+		bytes.Equal(q.Expect.Value, before.Value)
 }
 
 func (entry LogEntry) swappedOnReplay(before *Value) bool {
 	q := entry.Request
-	if q.Kind != CAS {
+	if !q.Kind.isCAS() {
 		return false
 	}
 	// A successful CAS has an origin-assigned HLC. Replay its recorded
@@ -89,14 +98,14 @@ func (entry LogEntry) swappedOnReplay(before *Value) bool {
 	}
 	// Original string-only checkpoints also have unstamped successes. Their
 	// records and expectations had zero HLC and type, including after import.
-	return q.matches(before) && (before == nil ||
+	return q.Kind == CAS && q.matches(before) && (before == nil ||
 		before.Hlc == 0 && before.Vtyp == 0 && q.Expect.Hlc == 0)
 }
 
 func (entry LogEntry) apply(before *Value, swapped bool) (*Value, Result) {
 	q := entry.Request
 	out := Result{Before: before, Swapped: swapped}
-	if q.Kind == CAS && !swapped {
+	if q.Kind.isCAS() && !swapped {
 		return before, out
 	}
 	if q.Write == nil && q.Kind != FetchAdd {
@@ -368,8 +377,9 @@ func (r *Replica) drive(c *cell, key string) []Message {
 			return nil
 		}
 		entry := LogEntry{Request: chosen}
-		swapped := chosen.Kind == CAS && chosen.matches(c.value)
-		if chosen.Kind != CAS || swapped {
+		conditional := chosen.Kind.isCAS()
+		swapped := conditional && chosen.matches(c.value)
+		if !conditional || swapped {
 			if r.clock == math.MaxInt64 {
 				return nil
 			}
@@ -377,7 +387,7 @@ func (r *Replica) drive(c *cell, key string) []Message {
 			if chosen.Write != nil {
 				observed = chosen.Write.Hlc
 			}
-			if chosen.Expect != nil {
+			if !conditional && chosen.Expect != nil {
 				observed = max(observed, chosen.Expect.Hlc)
 			}
 			entry.Hlc = r.clock.ReceiveMessageWithHLC(observed)

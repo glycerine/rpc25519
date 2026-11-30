@@ -266,6 +266,9 @@ func TestRecordVersionAndOwnership(t *testing.T) {
 	if retry := perform(replace); !retry.Swapped || !baseline.Equal(retry.Before) {
 		t.Fatal("retry lost its original receipt")
 	}
+	if stale := perform(Request{Key: "k", ID: 14, Kind: CAShlc, Expect: baseline, Write: nil}); stale.Swapped || !second.Equal(stale.Before) {
+		t.Fatal("CAShlc accepted the read from before the identical rewrite")
+	}
 	replace.ID = 6
 	if stale := perform(replace); !stale.Swapped || !second.Equal(stale.Before) {
 		t.Fatal("an intervening same-byte write prevented CAS with the original read")

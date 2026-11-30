@@ -156,9 +156,11 @@ func runSimnetSeed(t *testing.T, seed int64, steps int) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			out := make(chan simnetResponse, count)
 			for i := range count {
-				q := Request{Key: strconv.Itoa(commands.Intn(8)), ID: uint64(offset + i + 1), Kind: Kind(commands.Intn(4))}
+				q := Request{Key: strconv.Itoa(commands.Intn(8)), ID: uint64(offset + i + 1), Kind: Kind(commands.Intn(int(CAShlc) + 1))}
 				q.Write = &Value{Key: q.Key, Value: []byte{byte(commands.Intn(3))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
-				if commands.Intn(2) == 0 {
+				if q.Kind == CAShlc {
+					q.Expect = lastObserved(history, q.Key)
+				} else if commands.Intn(2) == 0 {
 					q.Expect = &Value{Key: q.Key, Value: []byte{byte(commands.Intn(3))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 				}
 				dest := commands.Intn(n)

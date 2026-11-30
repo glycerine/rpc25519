@@ -49,11 +49,23 @@ func (s *simulation) event(format string, args ...any) {
 	s.trace.WriteByte('\n')
 }
 
+// Use a version a client actually saw. A concurrent write can make it stale.
+func lastObserved(history []porc.Operation, key string) *Value {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Input.(Request).Key == key {
+			return history[i].Output.(Result).Before
+		}
+	}
+	return nil
+}
+
 func (s *simulation) call(i int) {
 	key := fmt.Sprint(s.rng.Intn(2))
-	q := Request{Key: key, ID: uint64(s.serial + 1), Kind: Kind(s.rng.Intn(4))}
+	q := Request{Key: key, ID: uint64(s.serial + 1), Kind: Kind(s.rng.Intn(int(CAShlc) + 1))}
 	q.Write = &Value{Key: q.Key, Value: []byte{byte(s.rng.Intn(4))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
-	if s.rng.Intn(2) == 0 {
+	if q.Kind == CAShlc {
+		q.Expect = lastObserved(s.ops, key)
+	} else if s.rng.Intn(2) == 0 {
 		q.Expect = &Value{Key: q.Key, Value: []byte{byte(s.rng.Intn(4))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 	}
 	s.event("call client=%d req=%+v", i, q)
@@ -273,18 +285,20 @@ var registerModel = porc.Model{
 		}
 		match := q.Expect == nil && !prev.present
 		if q.Expect != nil && prev.present {
-			match = q.Expect.Vtyp == prev.vtyp && string(q.Expect.Value) == prev.data
+			match = q.Expect.Vtyp == prev.vtyp && string(q.Expect.Value) == prev.data &&
+				(q.Kind != CAShlc || q.Expect.Hlc == prev.version)
 		}
-		success := q.Kind == CAS && match
+		conditional := q.Kind == CAS || q.Kind == CAShlc
+		success := conditional && match
 		if got.Swapped != success {
 			return false, prev
 		}
-		if q.Kind == Read || q.Kind == CAS && !success {
+		if q.Kind == Read || conditional && !success {
 			return true, prev
 		}
 
 		next := registerState{lowerBound: max(prev.lowerBound, prev.version)}
-		if q.Kind != CAS && q.Expect != nil {
+		if !conditional && q.Expect != nil {
 			next.lowerBound = max(next.lowerBound, q.Expect.Hlc)
 		}
 		if q.Write != nil {

@@ -170,6 +170,10 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		if stored.Hlc <= put.Hlc {
 			t.Fatal("write did not advance past the caller's HLC")
 		}
+		stale := stored.clone()
+		stale.Hlc--
+		miss := Request{Key: record.Key, ID: 12, Kind: CAShlc, Expect: stale, Write: nil}
+		do(a, miss, Result{Before: stored})
 		do(a, Request{Key: "k", ID: 1, Kind: CAS, Write: Bytes("one")}, Result{Swapped: true})
 		b, stopB := startMember(t, clus, "member-b")
 		defer stopB()
@@ -231,12 +235,16 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		waitInstalled(t, c, 2)
 		read.ID++
 		do(b, read, Result{Before: stored})
-		do(b, Request{Key: record.Key, ID: 4, Kind: CAS, Expect: stored, Write: record}, Result{Before: stored, Swapped: true})
+		update := Request{Key: record.Key, ID: 4, Kind: CAShlc, Expect: stored, Write: record}
+		do(b, update, Result{Before: stored, Swapped: true})
 		read.ID = 5
 		after := do(c, read, Result{Before: record}).Before
 		if after.Hlc <= stored.Hlc {
 			t.Fatal("new origin assigned a version behind the recovered record")
 		}
+		do(c, miss, Result{Before: stored}) // receipt from before failover
+		do(c, update, Result{Before: stored, Swapped: true})
+		do(c, Request{Key: record.Key, ID: 13, Kind: CAShlc, Expect: stored, Write: nil}, Result{Before: after})
 		typeOnly := &Value{Vtyp: 7}
 		zero := &Value{}
 		do(c, Request{Key: record.Key, ID: 6, Kind: CAS, Expect: stored, Write: typeOnly}, Result{Before: after, Swapped: true})

@@ -81,6 +81,8 @@ Hermes stores a record with `Key string`, `Value []byte`, `Hlc tube.HLC`, and `V
 
 CAS compares both `Expect.Vtyp` and `Expect.Value` at the key selected by `Request.Key`. For example, `Expect: &Value{Vtyp: 7}` matches a present record with type 7 and zero bytes. Type 0 is an exact type too. A nil `Expect` matches only an absent key. CAS ignores `Expect.Hlc`, so an intervening write of the same type and bytes still matches.
 
+`svc.CAShlc(ctx, key, id, expected, replacement)` additionally requires an exact HLC match, including zero. Pass the record returned by a read as `expected` to detect an intervening write of identical bytes and type. A nil expectation still matches only absence. The result contains the observed prior record in `Before` and the comparison outcome in `Swapped`. The same operation is available through `Service.Do` with `Kind: hermes.CAShlc`.
+
 The origin assigns a fresh HLC to each successful update, advancing past the replacement's timestamp and versions it has learned. The chosen version travels with the command in INV and in checkpoints. Reads return the stored version. A retried update returns the prior record and version from its original receipt. The Hermes proposal tag orders concurrent candidates.
 
 Earlier Tube checkpoints with string values load with zero HLC and type. Live peers in one Hermes data view must use the same wire format and CAS semantics.

@@ -12,6 +12,8 @@ const (
 	CAS
 	// FetchAdd interprets byte strings as unsigned big-endian magnitudes.
 	FetchAdd
+	// CAShlc compares Vtyp, Value bytes, and the exact expected Hlc.
+	CAShlc
 )
 
 // Value is a stored record. A nil *Value denotes absence, including in CAS.
@@ -26,7 +28,7 @@ type Request struct {
 	Key    string `zid:"0"`
 	ID     uint64 `zid:"1"`
 	Kind   Kind   `zid:"2"`
-	Expect *Value `zid:"3"` // CAS compares Vtyp and Value bytes. Nil expects an absent key.
+	Expect *Value `zid:"3"` // Nil expects absence for both CAS operations.
 	Write  *Value `zid:"4"`
 }
 

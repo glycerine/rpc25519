@@ -197,6 +197,12 @@ func (s *Service) localTry(q Request) (Result, bool, error) {
 	return res, done, err
 }
 
+// CAShlc swaps the value at key if its bytes, Vtyp, and Hlc all match expect.
+// A nil expect matches absence. Retry the same operation with its original id.
+func (s *Service) CAShlc(ctx context.Context, key string, id uint64, expect, write *Value) (Result, error) {
+	return s.Do(ctx, Request{Key: key, ID: id, Kind: CAShlc, Expect: expect, Write: write})
+}
+
 // Do retries across the current membership until a response arrives or ctx
 // expires. After a timeout retry the same immutable update with its original
 // ID. Each new logical read needs a fresh ID.
