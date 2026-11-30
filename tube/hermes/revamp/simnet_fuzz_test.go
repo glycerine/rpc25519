@@ -215,6 +215,9 @@ func runSimnetSeed(t *testing.T, seed int64, steps int) {
 				retries += res.attempts - 1
 			}
 			cancel()
+			if len(history)%1000 == 0 && len(history) < steps {
+				t.Logf("simnet seed=%d completed=%d/%d faults=%d retries=%d", seed, len(history), steps, injections, retries)
+			}
 		}
 		for _, s := range peers {
 			waitInstalled(t, s, n)

@@ -81,7 +81,7 @@ From `tube/hermes`, run long fault campaigns with the ordinary Go test harness. 
 
 ```sh
 SCEN0=101 SCEN_BATCH=4 HERMES_SIMNET_STEPS=5000 \
-  go test -tags synctest -run '^TestSimnetFaultSchedules$' -count=1 -v -timeout=30m ./revamp
+  go test -tags synctest -run '^TestSimnetFaultSchedules$' -count=1 -v -timeout=2h ./revamp
 ```
 
 `SCEN0` selects the first seed, `SCEN_BATCH` counts consecutive scenarios, and `HERMES_SIMNET_STEPS` sets the total client operations per scenario. To replay one scenario, keep its operation count, set `SCEN0` to its seed and use `SCEN_BATCH=1`. The seed fixes the client commands and the fault schedule. Goroutine interleavings can vary between runs.
@@ -113,3 +113,7 @@ TLC 2026.09.29.022038 completed exhaustive breadth-first and temporal checks for
 Four deliberately broken runs produced counterexamples. Accepting an untagged grant violated fencing, disabling retransmission violated liveness, and both self-only certification and cross-view ACK reuse violated the client-history invariant.
 
 The original 4,096 seeded schedules and 4,892 Go fuzz cases exercised the in-memory replica scheduler. Only the membership side of the original integration test used Simnet. Those figures count in-memory runs.
+
+With the circuit transport, the custom Simnet harness passed seeds 1–100 at 25 client operations each and seeds 0–31 at 1,000 each. Porcupine accepted every per-key history, including the recovery reads. The race-enabled revamp suite passed, and the circuit integration test passed 20 repetitions. The supplemental Go fuzz smoke run passed 150 cases.
+
+Simnet exposed two startup and recovery defects. A joining RMember could enter follower mode before it discovered that the czar lease had expired. It now accepts the roster before entering that state. Concurrent circuit setup also exposed a network-held dial mutex that could stall virtual time. rpc25519 serializes dials to a missing destination with a cancellable channel. The existing-route path bypasses it.
