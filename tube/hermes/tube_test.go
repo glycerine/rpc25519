@@ -231,6 +231,11 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		waitInstalled(t, c, 2)
 		read.ID++
 		do(b, read, Result{Before: stored})
+		do(b, Request{Key: record.Key, ID: 4, Kind: CAS, Expect: stored, Write: record}, Result{Before: stored, Swapped: true})
+		read.ID = 5
+		if after := do(c, read, Result{Before: record}).Before; after.Hlc <= stored.Hlc {
+			t.Fatal("new origin assigned a version behind the recovered record")
+		}
 		do(b, Request{Key: "counter", ID: 22}, Result{Before: Bytes("\x02")})
 		do(b, Request{Key: "k", ID: 4}, Result{Before: Bytes("two")})
 		do(c, Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("one"), Write: Bytes("two")}, Result{Before: Bytes("one"), Swapped: true})
