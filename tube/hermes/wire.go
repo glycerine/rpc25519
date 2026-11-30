@@ -40,8 +40,11 @@ type Result struct {
 // KeyState is the materialized payload of an accepted Hermes proposal.
 // Clock retains the assigned HLC even when the key has been deleted.
 type KeyState struct {
-	Value *Value   `zid:"0"`
-	Clock tube.HLC `zid:"1"`
+	Value    *Value   `zid:"0"`
+	Clock    tube.HLC `zid:"1"`
+	Revision uint64   `zid:"2"`
+	ID       uint64   `zid:"3"`
+	Reply    Result   `zid:"4"`
 }
 
 // LogEntry records the origin-assigned version alongside the original command.
@@ -64,7 +67,6 @@ const (
 	Validate
 )
 
-// Log is in execution order. Every published slice is immutable.
 type Message struct {
 	View tube.RMVersionTuple `zid:"0"`
 	From string              `zid:"1"`
@@ -72,12 +74,12 @@ type Message struct {
 	Key  string              `zid:"3"`
 	Kind MessageKind         `zid:"4"`
 	Tag  Tag                 `zid:"5"`
-	Log  []LogEntry          `zid:"6"`
+	State *KeyState          `zid:"6"`
 }
 
 // SnapshotReply distinguishes an uninstalled shadow from an empty sealed donor.
 type SnapshotReply struct {
 	Available   bool                  `zid:"0"`
 	Uninstalled bool                  `zid:"1"`
-	Keys        map[string][]LogEntry `zid:"2"`
+	Keys        map[string]*KeyState `zid:"2"`
 }
