@@ -29,6 +29,8 @@ github.com/glycerine/blake2b v0.0.0-20151022103502-3c8c640cd7be h1:XBJdPGgA3qqhW
 github.com/glycerine/blake2b v0.0.0-20151022103502-3c8c640cd7be/go.mod h1:OSCrScrFAjcBObrulk6BEQlytA462OkG1UGB5NYj9kE=
 github.com/glycerine/blake3 v1.5.2 h1:lE+WPREJhqdWt5/va+byQccckYQwN41Uu/K+u3KRxdE=
 github.com/glycerine/blake3 v1.5.2/go.mod h1:c/clAKPeDtoJM2aRKbbXWCOtgra+AlmsTD9z6EH7iYo=
+github.com/glycerine/blake3 v1.5.3 h1:m3SlfwwIaCbRayvkml004it/9ms1JTCHzbLbTQiG+eA=
+github.com/glycerine/blake3 v1.5.3/go.mod h1:c/clAKPeDtoJM2aRKbbXWCOtgra+AlmsTD9z6EH7iYo=
 github.com/glycerine/cryrand v0.9.0 h1:hRm0JAZu85wMK9nBYOIYOfVwSVC2wyi1iNBD/mopdeU=
 github.com/glycerine/cryrand v0.9.0/go.mod h1:GkqmLhwl9yG9cM23Dgieg1XXUxEpANDLuJmmgtqwYY8=
 github.com/glycerine/fisherexact v0.3.6 h1:HAm57EZGcbMcgw8zaBnuvq+pFZTHB3RkVHSztpurU6U=
@@ -71,6 +73,7 @@ github.com/glycerine/yogadb v0.20.5 h1:v9ysRuMquj5eD2z3O10e+IIgD73S0rxJ07jdQ1Q+c
 github.com/glycerine/yogadb v0.20.5/go.mod h1:JWtxgBSXKT2iu2OKYv/wR1fAWzOgpW3xY38Y7SBKBFs=
 github.com/glycerine/yogadb v0.20.6 h1:NfDx5QwWoAKDkZQUIzn1wqGfJwdrmYGdklZWEGKgVEQ=
 github.com/glycerine/yogadb v0.20.6/go.mod h1:bmKP+XrLz9+MDbWdl7FxPPoMp9ebqge7E9nBC7LPjUk=
+github.com/glycerine/yogadb v0.20.11/go.mod h1:yPfRU7VndqcpEsSZbpi0w9gKaSbeSBX2OshLQdqSBJE=
 github.com/glycerine/zygomys/v9 v9.6.4 h1:lhSoxXAuiW6vXvrFQh/PbwWEO81hv3cVrMUUZ7o5G1w=
 github.com/glycerine/zygomys/v9 v9.6.4/go.mod h1:+5AzbzmLb9nv3wrE44I7ilaV1dxkm3u2BmkA7+xKCbI=
 github.com/go-errors/errors v1.4.2 h1:J6MZopCL4uSllY1OfXM374weqZFFItUbrImctkmUxIA=
