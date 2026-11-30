@@ -159,7 +159,7 @@ func runSimnetSeed(t *testing.T, seed int64, steps int) {
 				q := Request{Key: strconv.Itoa(commands.Intn(8)), ID: uint64(offset + i + 1), Kind: Kind(commands.Intn(4))}
 				q.Write = &Value{Key: q.Key, Value: []byte{byte(commands.Intn(3))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 				if commands.Intn(2) == 0 {
-					q.Expect = &Value{Key: q.Key, Value: []byte{byte(commands.Intn(3))}, Vtyp: q.ID % 2}
+					q.Expect = &Value{Key: q.Key, Value: []byte{byte(commands.Intn(3))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 				}
 				dest := commands.Intn(n)
 				lose := q.Kind != Read && commands.Intn(5) == 0

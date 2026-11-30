@@ -54,7 +54,7 @@ func (s *simulation) call(i int) {
 	q := Request{Key: key, ID: uint64(s.serial + 1), Kind: Kind(s.rng.Intn(4))}
 	q.Write = &Value{Key: q.Key, Value: []byte{byte(s.rng.Intn(4))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 	if s.rng.Intn(2) == 0 {
-		q.Expect = &Value{Key: q.Key, Value: []byte{byte(s.rng.Intn(4))}, Vtyp: q.ID % 2}
+		q.Expect = &Value{Key: q.Key, Value: []byte{byte(s.rng.Intn(4))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 	}
 	s.event("call client=%d req=%+v", i, q)
 	s.users[i] = &pendingCall{q, s.serial}
@@ -273,8 +273,7 @@ var registerModel = porc.Model{
 		}
 		match := q.Expect == nil && !prev.present
 		if q.Expect != nil && prev.present {
-			match = q.Expect.Vtyp == prev.vtyp && string(q.Expect.Value) == prev.data &&
-				(q.Expect.Hlc == 0 || q.Expect.Hlc == prev.version)
+			match = q.Expect.Vtyp == prev.vtyp && string(q.Expect.Value) == prev.data
 		}
 		success := q.Kind == CAS && match
 		if got.Swapped != success {
@@ -285,7 +284,7 @@ var registerModel = porc.Model{
 		}
 
 		next := registerState{lowerBound: max(prev.lowerBound, prev.version)}
-		if q.Expect != nil {
+		if q.Kind != CAS && q.Expect != nil {
 			next.lowerBound = max(next.lowerBound, q.Expect.Hlc)
 		}
 		if q.Write != nil {

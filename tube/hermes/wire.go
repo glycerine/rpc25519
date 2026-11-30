@@ -26,7 +26,7 @@ type Request struct {
 	Key    string `zid:"0"`
 	ID     uint64 `zid:"1"`
 	Kind   Kind   `zid:"2"`
-	Expect *Value `zid:"3"`
+	Expect *Value `zid:"3"` // CAS compares Vtyp and Value bytes. Nil expects an absent key.
 	Write  *Value `zid:"4"`
 }
 
@@ -39,7 +39,7 @@ type Result struct {
 // Replaying a receipt must never consult the clock.
 type LogEntry struct {
 	Request Request  `zid:"0"`
-	Hlc     tube.HLC `zid:"1"`
+	Hlc     tube.HLC `zid:"1"` // Zero for a failed CAS or a legacy entry predating write versions.
 }
 
 type Tag struct {

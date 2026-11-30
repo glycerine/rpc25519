@@ -79,9 +79,11 @@ The correspondence between models and Go is checked through shared transition ru
 
 Hermes stores a record with `Key string`, `Value []byte`, `Hlc tube.HLC`, and `Vtyp uint64`. The request key selects the register and fills an omitted record key. A nil record denotes absence. A non-nil record with zero bytes is present. Put and successful CAS store the supplied bytes and user-defined type. Fetch-add retains the existing counter's type or takes the operand's type when creating a counter.
 
-The origin assigns a fresh HLC to each successful update, advancing past the caller's timestamp and versions it has learned. The chosen version travels with the command in INV and in checkpoints. Reads return the stored version. A retried update returns the prior record and version from its original receipt. CAS compares the bytes and type, and a nonzero expected HLC also requires that exact version. Using a previously read nonzero version as the expectation detects an intervening write of identical bytes. The Hermes proposal tag still orders concurrent candidates.
+CAS compares both `Expect.Vtyp` and `Expect.Value` at the key selected by `Request.Key`. For example, `Expect: &Value{Vtyp: 7}` matches a present record with type 7 and zero bytes. Type 0 is an exact type too. A nil `Expect` matches only an absent key. CAS ignores `Expect.Hlc`, so an intervening write of the same type and bytes still matches.
 
-Earlier Tube checkpoints with string values load with zero HLC and type. Live peers in one Hermes data view must use the same wire format.
+The origin assigns a fresh HLC to each successful update, advancing past the replacement's timestamp and versions it has learned. The chosen version travels with the command in INV and in checkpoints. Reads return the stored version. A retried update returns the prior record and version from its original receipt. The Hermes proposal tag orders concurrent candidates.
+
+Earlier Tube checkpoints with string values load with zero HLC and type. Live peers in one Hermes data view must use the same wire format and CAS semantics.
 
 From `tube/hermes`, run long fault campaigns with the ordinary Go test harness. This example gives each of five clients 1,000 operations in each scenario.
 

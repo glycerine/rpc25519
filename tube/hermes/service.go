@@ -201,7 +201,7 @@ func (s *Service) localTry(q Request) (Result, bool, error) {
 // expires. After a timeout retry the same immutable update with its original
 // ID. Each new logical read needs a fresh ID.
 func (s *Service) Do(ctx context.Context, q Request) (Result, error) {
-	if err := q.check(); err != nil {
+	if err := q.prepare(); err != nil {
 		return Result{}, err
 	}
 	tick := time.NewTicker(s.period)

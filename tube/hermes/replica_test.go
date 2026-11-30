@@ -267,23 +267,63 @@ func TestRecordVersionAndOwnership(t *testing.T) {
 		t.Fatal("retry lost its original receipt")
 	}
 	replace.ID = 6
-	if stale := perform(replace); stale.Swapped || !second.Equal(stale.Before) {
-		t.Fatal("stale version matched the same bytes")
+	if stale := perform(replace); !stale.Swapped || !second.Equal(stale.Before) {
+		t.Fatal("an intervening same-byte write prevented CAS with the original read")
 	}
-	replace.ID++
-	replace.Expect = second.clone()
-	replace.Expect.Vtyp++
-	if wrongType := perform(replace); wrongType.Swapped || !second.Equal(read(8)) {
-		t.Fatal("type mismatch changed the record")
+	third := read(7)
+	replace.ID = 8
+	replace.Expect = third.clone()
+	replace.Expect.Key = "another key"
+	replace.Expect.Hlc = math.MaxInt64
+	replace.Write = &Value{Value: []byte{0xff}, Vtyp: 24}
+	if typed := perform(replace); !typed.Swapped || !third.Equal(typed.Before) {
+		t.Fatal("CAS rejected matching bytes and type")
 	}
-	add := Request{Key: "k", ID: 9, Kind: FetchAdd, Write: &Value{Value: []byte{1}, Vtyp: 8}}
-	if !second.Equal(perform(add).Before) {
+	current := read(9)
+	if !bytes.Equal(current.Value, replace.Write.Value) || current.Vtyp != 24 || current.Hlc <= third.Hlc {
+		t.Fatalf("CAS installed %+v", current)
+	}
+	replace.ID = 10
+	replace.Expect = current.clone()
+	replace.Expect.Value[0] ^= 1
+	if mismatch := perform(replace); mismatch.Swapped || !current.Equal(mismatch.Before) || !current.Equal(read(11)) {
+		t.Fatal("CAS with different bytes changed the record")
+	}
+	add := Request{Key: "k", ID: 12, Kind: FetchAdd, Write: &Value{Value: []byte{1}, Vtyp: 8}}
+	if !current.Equal(perform(add).Before) {
 		t.Fatal("increment lost the prior record")
 	}
-	sum := read(10)
-	if sum.Hlc <= second.Hlc || sum.Vtyp != 42 || !bytes.Equal(sum.Value, []byte{1, 0}) {
+	sum := read(13)
+	if sum.Hlc <= current.Hlc || sum.Vtyp != 24 || !bytes.Equal(sum.Value, []byte{1, 0}) {
 		t.Fatalf("increment produced %+v", sum)
 	}
+}
+
+func TestReplayPreservesPriorCASDecision(t *testing.T) {
+	r := newFixture(t, "a").nodes["a"]
+	record := &Value{Key: "k", Value: []byte("same"), Vtyp: 7}
+	stale := record.clone()
+	stale.Hlc = 122
+	oldFailure := Request{Key: "k", ID: 2, Kind: CAS, Expect: stale, Write: Bytes("unused")}
+	oldSuccess := Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("same"), Write: record}
+	// First a version-sensitive CAS failed. A later bytes-only CAS succeeded
+	// with expected type zero against stored type seven.
+	r.load(r.cell("k"), []LogEntry{
+		{Request: Request{Key: "k", ID: 1, Kind: Put, Write: record}, Hlc: 123},
+		{Request: oldFailure},
+		{Request: oldSuccess, Hlc: 124},
+	})
+	want := record.clone()
+	want.Hlc = 123
+	requireResult(t, r, oldFailure, Result{Before: want})
+	requireResult(t, r, oldSuccess, Result{Before: want, Swapped: true})
+	want.Hlc = 124
+	fresh := oldSuccess
+	fresh.ID = 4
+	r.Try(fresh)
+	r.Tick()
+	requireResult(t, r, fresh, Result{Before: want})
+	requireResult(t, r, Request{Key: "k", ID: 5}, Result{Before: want})
 }
 
 func TestReadOriginalCheckpoint(t *testing.T) {

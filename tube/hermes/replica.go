@@ -46,9 +46,13 @@ func (q Request) equal(other Request) bool {
 		q.Expect.Equal(other.Expect) && q.Write.Equal(other.Write)
 }
 
-func (q Request) check() error {
+func (q *Request) prepare() error {
 	if q.Kind > FetchAdd {
 		return errors.New("invalid register command")
+	}
+	// The expected bytes and type identify the CAS operand, including on retries.
+	if q.Kind == CAS && q.Expect != nil {
+		q.Expect = &Value{Value: q.Expect.Value, Vtyp: q.Expect.Vtyp}
 	}
 	for _, v := range []*Value{q.Expect, q.Write} {
 		if v != nil && v.Key != "" && v.Key != q.Key {
@@ -66,24 +70,34 @@ func (r Result) clone() Result {
 	return r
 }
 
-// A zero expected HLC keeps a value-based CAS. Reading a record and using
-// it as Expect also checks its version, detecting intervening equal writes.
 func (q Request) matches(before *Value) bool {
 	if q.Expect == nil || before == nil {
 		return q.Expect == before
 	}
-	return (q.Expect.Hlc == 0 || q.Expect.Hlc == before.Hlc) &&
-		q.Expect.Vtyp == before.Vtyp && bytes.Equal(q.Expect.Value, before.Value)
+	return q.Expect.Vtyp == before.Vtyp && bytes.Equal(q.Expect.Value, before.Value)
 }
 
-func (entry LogEntry) apply(before *Value) (*Value, Result) {
+func (entry LogEntry) swappedOnReplay(before *Value) bool {
 	q := entry.Request
-	out := Result{Before: before}
-	if q.Kind == CAS {
-		out.Swapped = q.matches(before)
-		if !out.Swapped {
-			return before, out
-		}
+	if q.Kind != CAS {
+		return false
+	}
+	// A successful CAS has an origin-assigned HLC. Replay its recorded
+	// decision even if the comparison rules have since changed.
+	if entry.Hlc != 0 {
+		return true
+	}
+	// Original string-only checkpoints also have unstamped successes. Their
+	// records and expectations had zero HLC and type, including after import.
+	return q.matches(before) && (before == nil ||
+		before.Hlc == 0 && before.Vtyp == 0 && q.Expect.Hlc == 0)
+}
+
+func (entry LogEntry) apply(before *Value, swapped bool) (*Value, Result) {
+	q := entry.Request
+	out := Result{Before: before, Swapped: swapped}
+	if q.Kind == CAS && !swapped {
+		return before, out
 	}
 	if q.Write == nil && q.Kind != FetchAdd {
 		return nil, out
@@ -148,7 +162,7 @@ func (r *Replica) load(c *cell, log []LogEntry) {
 	c.receipts = make(map[uint64]Result, len(log))
 	for _, entry := range c.log {
 		r.clock = max(r.clock, entry.Hlc)
-		c.value, c.receipts[entry.Request.ID] = entry.apply(c.value)
+		c.value, c.receipts[entry.Request.ID] = entry.apply(c.value, entry.swappedOnReplay(c.value))
 	}
 }
 
@@ -272,7 +286,7 @@ func (r *Replica) cell(k string) *cell {
 // Try samples a leased local read or receipt. Pending work is driven by Tick.
 // A live client repeats Try with the same request across the current roster.
 func (r *Replica) Try(q Request) (Result, bool, error) {
-	if err := q.check(); err != nil {
+	if err := q.prepare(); err != nil {
 		return Result{}, false, err
 	}
 	r.mu.Lock()
@@ -354,7 +368,8 @@ func (r *Replica) drive(c *cell, key string) []Message {
 			return nil
 		}
 		entry := LogEntry{Request: chosen}
-		if chosen.Kind != CAS || chosen.matches(c.value) {
+		swapped := chosen.Kind == CAS && chosen.matches(c.value)
+		if chosen.Kind != CAS || swapped {
 			if r.clock == math.MaxInt64 {
 				return nil
 			}
@@ -368,7 +383,7 @@ func (r *Replica) drive(c *cell, key string) []Message {
 			entry.Hlc = r.clock.ReceiveMessageWithHLC(observed)
 		}
 		c.log = append(slices.Clip(c.log), entry)
-		c.value, c.receipts[chosen.ID] = entry.apply(c.value)
+		c.value, c.receipts[chosen.ID] = entry.apply(c.value, swapped)
 		c.tag = Tag{c.tag.Round + 1, r.id}
 		c.installVotes(c.tag, r.id)
 		c.valid = false

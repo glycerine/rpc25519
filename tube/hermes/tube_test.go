@@ -233,9 +233,18 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		do(b, read, Result{Before: stored})
 		do(b, Request{Key: record.Key, ID: 4, Kind: CAS, Expect: stored, Write: record}, Result{Before: stored, Swapped: true})
 		read.ID = 5
-		if after := do(c, read, Result{Before: record}).Before; after.Hlc <= stored.Hlc {
+		after := do(c, read, Result{Before: record}).Before
+		if after.Hlc <= stored.Hlc {
 			t.Fatal("new origin assigned a version behind the recovered record")
 		}
+		typeOnly := &Value{Vtyp: 7}
+		zero := &Value{}
+		do(c, Request{Key: record.Key, ID: 6, Kind: CAS, Expect: stored, Write: typeOnly}, Result{Before: after, Swapped: true})
+		do(b, Request{Key: record.Key, ID: 7, Kind: CAS, Expect: zero, Write: zero}, Result{Before: typeOnly})
+		do(c, Request{Key: record.Key, ID: 8, Kind: CAS, Expect: typeOnly, Write: zero}, Result{Before: typeOnly, Swapped: true})
+		do(b, Request{Key: record.Key, ID: 9, Kind: CAS, Expect: nil, Write: typeOnly}, Result{Before: zero})
+		do(b, Request{Key: record.Key, ID: 10, Kind: CAS, Expect: zero, Write: nil}, Result{Before: zero, Swapped: true})
+		do(c, Request{Key: record.Key, ID: 11, Kind: CAS, Expect: zero, Write: typeOnly}, Result{})
 		do(b, Request{Key: "counter", ID: 22}, Result{Before: Bytes("\x02")})
 		do(b, Request{Key: "k", ID: 4}, Result{Before: Bytes("two")})
 		do(c, Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("one"), Write: Bytes("two")}, Result{Before: Bytes("one"), Swapped: true})
