@@ -1,25 +1,13 @@
 package revamp
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
 	"errors"
-	"fmt"
-	"net/http"
 	"sync"
 	"time"
 
 	"github.com/glycerine/rpc25519/tube"
 )
-
-// Transport routes to a name from the Tube roster. Call and Snapshot must
-// verify the destination incarnation even when a name or address is reused.
-type Transport interface {
-	Send(context.Context, string, Message) error
-	Call(context.Context, string, string, Request) (Result, bool, error)
-	Snapshot(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error)
-}
 
 // Service runs on one membership incarnation. Each restart needs a fresh
 // RMember. Attach after starting membership and before draining its upcalls.
@@ -27,7 +15,7 @@ type Service struct {
 	replica   *Replica
 	member    *tube.RMember
 	store     ManifestStore
-	transport Transport
+	transport *circuitPeer
 	period    time.Duration
 	outMu     sync.Mutex
 	sender    context.Context
@@ -40,8 +28,8 @@ type Service struct {
 // bootstrap an old checkpoint and forget updates it has already ACKed.
 var attachedMembers sync.Map // *tube.RMember -> struct{}
 
-func Attach(ctx context.Context, m *tube.RMember, tr Transport, retry time.Duration) (*Service, error) {
-	if m == nil || tr == nil || retry <= 0 {
+func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service, error) {
+	if m == nil || retry <= 0 {
 		return nil, errors.New("invalid Hermes service configuration")
 	}
 	select {
@@ -61,11 +49,18 @@ func Attach(ctx context.Context, m *tube.RMember, tr Transport, retry time.Durat
 	if _, exists := attachedMembers.LoadOrStore(m, struct{}{}); exists {
 		return nil, errors.New("a Hermes replica already owns this Tube incarnation")
 	}
+	s := &Service{replica: r, member: m, store: newTubeStore(m), period: retry}
+	tr, err := startCircuitPeer(s)
+	if err != nil {
+		attachedMembers.Delete(m)
+		return nil, err
+	}
+	s.transport = tr
 	go func() {
 		<-m.Czar.Halt.Done.Chan
 		attachedMembers.Delete(m)
 	}()
-	return &Service{replica: r, member: m, store: newTubeStore(m), transport: tr, period: retry}, nil
+	return s, nil
 }
 
 // Run owns both RMember upcall channels. Storage and network stalls cannot
@@ -90,6 +85,7 @@ func (s *Service) Run(ctx context.Context) error {
 		s.outMu.Lock()
 		s.sender = nil
 		s.outMu.Unlock()
+		s.transport.close()
 		s.writers.Wait()
 	}()
 	loop := func(work func(context.Context)) {
@@ -189,7 +185,7 @@ func (s *Service) writePeer(ctx context.Context, id string, q *peerQueue) {
 		s.outMu.Unlock()
 		v := s.replica.target()
 		if name := v.Members[id]; name != "" && m.View.VersionEqual(&v.View) {
-			_ = s.transport.Send(ctx, name, m)
+			_ = s.transport.Send(ctx, v.Routes[id], m)
 		}
 	}
 }
@@ -225,7 +221,7 @@ func (s *Service) Do(ctx context.Context, q Request) (Result, error) {
 				if id == s.replica.id {
 					continue
 				}
-				got, done, err := s.transport.Call(ctx, v.Members[id], id, q)
+				got, done, err := s.transport.Call(ctx, v.Routes[id], id, q)
 				if err == nil && done {
 					return got, nil
 				}
@@ -233,111 +229,4 @@ func (s *Service) Do(ctx context.Context, q Request) (Result, error) {
 		}
 	}
 	return Result{}, ctx.Err()
-}
-
-type wireCall struct {
-	To      string
-	Method  string
-	Msg     Message
-	Request Request
-	Source  tube.RMVersionTuple
-}
-type wireReply struct {
-	Snapshot SnapshotReply
-	Result   Result
-	Done     bool
-}
-
-// ServeHTTP implements the peer endpoint. Mount it on a trusted peer
-// listener. HTTPTransport accepts an application-configured mTLS client.
-func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
-		return
-	}
-	var in wireCall
-	if err := gob.NewDecoder(r.Body).Decode(&in); err != nil {
-		http.Error(w, "invalid Hermes RPC", http.StatusBadRequest)
-		return
-	}
-	if in.To != s.replica.id {
-		http.Error(w, "incarnation changed", http.StatusConflict)
-		return
-	}
-	var out wireReply
-	switch in.Method {
-	case "deliver":
-		s.emit(s.replica.Deliver(in.Msg))
-	case "snapshot":
-		out.Snapshot = s.replica.snapshot(in.Source)
-	case "try":
-		var err error
-		out.Result, out.Done, err = s.localTry(in.Request)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-	default:
-		http.Error(w, "unknown Hermes RPC", http.StatusBadRequest)
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	_ = gob.NewEncoder(w).Encode(out)
-}
-
-// HTTPTransport separates address lookup from membership. Endpoints maps
-// Tube member names to HTTP(S) URLs. Membership admission uses Tube IDs.
-type HTTPTransport struct {
-	Client    *http.Client
-	Endpoints map[string]string
-	Timeout   time.Duration
-}
-
-func (h *HTTPTransport) rpc(ctx context.Context, name string, in wireCall) (wireReply, error) {
-	var out wireReply
-	url := h.Endpoints[name]
-	if url == "" {
-		return out, fmt.Errorf("no route for member %q", name)
-	}
-	wait := h.Timeout
-	if wait <= 0 {
-		wait = time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	var body bytes.Buffer
-	if err := gob.NewEncoder(&body).Encode(in); err != nil {
-		return out, err
-	}
-	q, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
-	if err != nil {
-		return out, err
-	}
-	client := h.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(q)
-	if err != nil {
-		return out, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return out, fmt.Errorf("peer %s returned %s", name, resp.Status)
-	}
-	err = gob.NewDecoder(resp.Body).Decode(&out)
-	return out, err
-}
-
-func (h *HTTPTransport) Send(ctx context.Context, name string, m Message) error {
-	_, e := h.rpc(ctx, name, wireCall{To: m.To, Method: "deliver", Msg: m})
-	return e
-}
-func (h *HTTPTransport) Call(ctx context.Context, name, id string, q Request) (Result, bool, error) {
-	a, e := h.rpc(ctx, name, wireCall{To: id, Method: "try", Request: q})
-	return a.Result, a.Done, e
-}
-func (h *HTTPTransport) Snapshot(ctx context.Context, id, name string, v tube.RMVersionTuple) (SnapshotReply, error) {
-	a, e := h.rpc(ctx, name, wireCall{To: id, Method: "snapshot", Source: v})
-	return a.Snapshot, e
 }

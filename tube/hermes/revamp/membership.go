@@ -7,6 +7,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"time"
 
@@ -17,7 +18,7 @@ func roster(reply *tube.PingReply) (Roster, error) {
 	if reply == nil || reply.Vers == nil || reply.Members == nil || reply.Vers.CzarLeaseUntilTm.IsZero() {
 		return Roster{}, errors.New("incomplete Tube membership snapshot")
 	}
-	v := Roster{*reply.Vers, map[string]string{}}
+	v := Roster{View: *reply.Vers, Members: map[string]string{}, Routes: map[string]string{}}
 	names := map[string]bool{}
 	add := func(d *tube.PeerDetailPlus) error {
 		if d == nil || d.Det == nil || d.Det.Name == "" || d.Det.PeerID == "" ||
@@ -26,6 +27,13 @@ func roster(reply *tube.PingReply) (Roster, error) {
 		}
 		names[d.Det.Name] = true
 		v.Members[d.Det.PeerID] = d.Det.Name
+		// The czar overwrites Det.Addr with the pinger connection's
+		// ephemeral source address. Det.URL retains the listening peer.
+		u, err := url.Parse(d.Det.URL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("invalid Tube peer URL for %s", d.Det.Name)
+		}
+		v.Routes[d.Det.PeerID] = u.Scheme + "://" + u.Host
 		return nil
 	}
 	if err := add(reply.Members.CzarDet); err != nil {
@@ -112,13 +120,6 @@ func (s *tubeStore) Publish(ctx context.Context, version int64, cp Checkpoint) e
 	return err
 }
 
-// SnapshotReply distinguishes an uninstalled shadow from a donor whose
-// installed checkpoint happens to contain zero keys.
-type SnapshotReply struct {
-	Available, Uninstalled bool
-	Keys                   map[string][]Request
-}
-
 func (r *Replica) snapshot(source tube.RMVersionTuple) SnapshotReply {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -179,7 +180,11 @@ func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snap
 				snap = r.snapshot(source.Roster.View)
 			} else {
 				trial, cancel := context.WithTimeout(ctx, 2*time.Second)
-				snap, err = fetch(trial, id, source.Roster.Members[id], source.Roster.View)
+				addr := source.Roster.Routes[id]
+				if addr == "" { // Activation records written before circuit routes were persisted.
+					addr = target.Routes[id]
+				}
+				snap, err = fetch(trial, id, addr, source.Roster.View)
 				cancel()
 				if err != nil {
 					continue

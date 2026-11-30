@@ -5,6 +5,7 @@ package revamp
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"slices"
@@ -15,36 +16,7 @@ import (
 	"github.com/glycerine/rpc25519/tube"
 )
 
-type Kind uint8
-
-const (
-	Read Kind = iota
-	Put
-	CAS
-	// FetchAdd treats byte strings as unsigned big-endian integers. Missing
-	// and empty inputs have magnitude zero. The sum has minimal encoding.
-	FetchAdd
-)
-
-// Value distinguishes a missing key from a present, possibly empty byte string.
-type Value struct {
-	Present bool
-	Data    string
-}
-
 func Bytes(v string) Value { return Value{true, v} }
-
-type Request struct {
-	Key           string
-	ID            uint64
-	Kind          Kind
-	Expect, Write Value
-}
-
-type Result struct {
-	Before  Value
-	Swapped bool
-}
 
 func (q Request) check() error {
 	if q.Kind > FetchAdd || !q.Expect.Present && q.Expect.Data != "" || !q.Write.Present && q.Write.Data != "" {
@@ -71,35 +43,14 @@ func apply(q Request, before Value) (Value, Result) {
 	return before, out
 }
 
-type Tag struct {
-	Round  uint64
-	Origin string
-}
-
 func (t Tag) after(b Tag) bool {
 	return t.Round > b.Round || t.Round == b.Round && t.Origin > b.Origin
 }
 
-type MessageKind uint8
-
-const (
-	Invalidate MessageKind = iota
-	Acknowledge
-	Validate
-)
-
-// Log is in execution order. Every published slice is immutable.
-type Message struct {
-	View          tube.RMVersionTuple
-	From, To, Key string
-	Kind          MessageKind
-	Tag           Tag
-	Log           []Request
-}
-
 type Roster struct {
 	View    tube.RMVersionTuple
-	Members map[string]string // Tube incarnation -> routing name
+	Members map[string]string // Tube incarnation -> member name
+	Routes  map[string]string // Tube incarnation -> rpc25519 server URL
 }
 
 type Checkpoint struct {
@@ -174,11 +125,9 @@ func NewReplica(incarnation string, drift time.Duration, now func() time.Time) (
 }
 
 func copyRoster(v Roster) Roster {
-	m := make(map[string]string, len(v.Members))
-	for id, name := range v.Members {
-		m[id] = name
-	}
-	return Roster{v.View, m}
+	v.Members = maps.Clone(v.Members)
+	v.Routes = maps.Clone(v.Routes)
+	return v
 }
 
 // Observe accepts a monotone RM snapshot. It pins the issuer deadline on

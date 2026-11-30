@@ -4,9 +4,6 @@ package revamp
 
 import (
 	"context"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -15,76 +12,93 @@ import (
 	"github.com/glycerine/rpc25519/tube"
 )
 
-// Exercise the actual HTTP codec and handlers using a virtual-time transport.
-type httpRoutes struct {
-	mu      sync.Mutex
-	byName  map[string]*Service
-	blocked string
+func startMember(t *testing.T, clus *tube.TubeCluster, name string) (*Service, func()) {
+	t.Helper()
+	cfg := *clus.Cfg
+	cfg.MyName = name
+	cfg.PeerServiceName = tube.TUBE_CLIENT
+	cfg.ClockDriftBound = 500 * time.Millisecond
+	m := tube.NewRMember(t.Name(), &cfg)
+	m.Start()
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := Attach(ctx, m, 150*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		<-done
+		m.Czar.Halt.RequestStop()
+		<-m.Czar.Halt.Done.Chan
+	})
+	return s, stop
 }
 
-func (h *httpRoutes) RoundTrip(q *http.Request) (*http.Response, error) {
-	h.mu.Lock()
-	s := h.byName[q.URL.Host]
-	if q.URL.Host == h.blocked {
-		s = nil
+func waitInstalled(t *testing.T, s *Service, n int) {
+	t.Helper()
+	for range 400 {
+		s.replica.mu.Lock()
+		ok := s.replica.open() && len(s.replica.data.Members) == n
+		s.replica.mu.Unlock()
+		if ok {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	h.mu.Unlock()
-	if s == nil {
-		return nil, fmt.Errorf("no route to %s", q.URL.Host)
+	cp, ver, e := s.store.Load(context.Background())
+	t.Fatalf("no leased %d-member installation on %s; target=%v store=%+v v=%d err=%v", n, s.replica.id, s.replica.target(), cp, ver, e)
+}
+
+// A cannot receive a certificate during the partition. The followers must
+// publish on peer votes while A still has the candidate marked Invalid.
+func checkCircuitO3(t *testing.T, clus *tube.TubeCluster, a, b, c *Service) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	v := a.replica.target()
+	for _, dest := range []*Service{b, c} {
+		id := dest.replica.id
+		if _, done, err := a.transport.Call(ctx, v.Routes[id], id, Request{Key: "warm", ID: 1}); !done || err != nil {
+			t.Fatalf("warm circuit to %s: done=%t err=%v", id, done, err)
+		}
 	}
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, q)
-	return rec.Result(), nil
+	sim := clus.Cfg.RpcCfg.GetSimnet()
+	a.member.TubeClient().DeafToReads(1)
+	defer func() {
+		if err := sim.AllHealthy(true, true); err != nil {
+			t.Error(err)
+		}
+	}()
+	q := Request{Key: "o3", ID: 1, Kind: Put, Write: Bytes("binary\xff")}
+	if _, done, err := a.localTry(q); done || err != nil {
+		t.Fatalf("origin admission: done=%t err=%v", done, err)
+	}
+	read := Request{Key: "o3", ID: 2}
+	// A read queued before the INV could already have observed absence.
+	// Poll with fresh logical reads until the new value is visible.
+	for i := range 80 {
+		read.ID = uint64(2 + i)
+		got, done, err := c.localTry(read)
+		if done && err == nil && got.Before == q.Write {
+			a.replica.mu.Lock()
+			originValid := a.replica.cell(q.Key).valid
+			a.replica.mu.Unlock()
+			if originValid {
+				t.Fatal("origin validated despite Simnet blocking its input")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("follower never published while coordinator input was partitioned")
 }
 
 func TestTubeMembershipAndActivation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clus, _, leader, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
 		defer clus.Close()
-		routes := &httpRoutes{byName: map[string]*Service{}}
-		tr := &HTTPTransport{Client: &http.Client{Transport: routes}, Endpoints: map[string]string{"member-a": "http://member-a", "member-b": "http://member-b", "member-c": "http://member-c"}}
-		start := func(name string) (*Service, func()) {
-			cfg := *clus.Cfg
-			cfg.MyName = name
-			cfg.PeerServiceName = tube.TUBE_CLIENT
-			cfg.ClockDriftBound = 500 * time.Millisecond
-			m := tube.NewRMember(t.Name(), &cfg)
-			m.Start()
-			ctx, cancel := context.WithCancel(context.Background())
-			s, err := Attach(ctx, m, tr, 150*time.Millisecond)
-			if err != nil {
-				t.Fatal(err)
-			}
-			routes.mu.Lock()
-			routes.byName[name] = s
-			routes.mu.Unlock()
-			done := make(chan error, 1)
-			go func() { done <- s.Run(ctx) }()
-			stop := sync.OnceFunc(func() {
-				cancel()
-				<-done
-				m.Czar.Halt.RequestStop()
-				<-m.Czar.Halt.Done.Chan
-				routes.mu.Lock()
-				delete(routes.byName, name)
-				routes.mu.Unlock()
-			})
-			return s, stop
-		}
-		wait := func(s *Service, n int) {
-			t.Helper()
-			for range 400 {
-				s.replica.mu.Lock()
-				ok := s.replica.open() && len(s.replica.data.Members) == n
-				s.replica.mu.Unlock()
-				if ok {
-					return
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			cp, ver, e := s.store.Load(context.Background())
-			t.Fatalf("no leased %d-member installation on %s; target=%v store=%+v v=%d err=%v", n, s.replica.id, s.replica.target(), cp, ver, e)
-		}
 		do := func(s *Service, q Request, want Result) {
 			t.Helper()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -94,29 +108,28 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 				t.Fatalf("request %+v got %+v, %v; want %+v", q, got, err, want)
 			}
 		}
-		a, stopA := start("member-a")
-		if _, err := Attach(t.Context(), a.member, tr, a.period); err == nil {
+		a, stopA := startMember(t, clus, "member-a")
+		if _, err := Attach(t.Context(), a.member, a.period); err == nil {
 			t.Fatal("attached two replicas to one incarnation")
 		}
 		defer stopA()
-		wait(a, 1)
+		waitInstalled(t, a, 1)
 		do(a, Request{Key: "k", ID: 1, Kind: CAS, Write: Bytes("one")}, Result{Swapped: true})
-		b, stopB := start("member-b")
+		b, stopB := startMember(t, clus, "member-b")
 		defer stopB()
-		wait(b, 2)
-		wait(a, 2)
+		waitInstalled(t, b, 2)
+		waitInstalled(t, a, 2)
 		do(b, Request{Key: "k", ID: 2}, Result{Before: Bytes("one")})
-		c, stopC := start("member-c")
+		c, stopC := startMember(t, clus, "member-c")
 		defer stopC()
-		wait(a, 3)
-		wait(b, 3)
-		wait(c, 3)
+		waitInstalled(t, a, 3)
+		waitInstalled(t, b, 3)
+		waitInstalled(t, c, 3)
 		do(c, Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("one"), Write: Bytes("two")}, Result{Before: Bytes("one"), Swapped: true})
+		checkCircuitO3(t, clus, a, b, c)
 		// Partition C's input. Two concurrent origins can invalidate one
 		// another, but neither can complete without C's vote.
-		routes.mu.Lock()
-		routes.blocked = "member-c"
-		routes.mu.Unlock()
+		c.member.TubeClient().DeafToReads(1)
 		type response struct {
 			result Result
 			err    error
@@ -136,9 +149,9 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 			t.Fatalf("RMW completed during partition: %+v", result)
 		default:
 		}
-		routes.mu.Lock()
-		routes.blocked = ""
-		routes.mu.Unlock()
+		if err := clus.Cfg.RpcCfg.GetSimnet().AllHealthy(true, true); err != nil {
+			t.Fatal(err)
+		}
 		seen := map[Value]bool{}
 		for range 2 {
 			out := <-responses
@@ -154,8 +167,8 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		stopA()
 		clus.Nodes[leader].Close()
 		<-clus.Nodes[leader].Halt.Done.Chan
-		wait(b, 2)
-		wait(c, 2)
+		waitInstalled(t, b, 2)
+		waitInstalled(t, c, 2)
 		do(b, Request{Key: "counter", ID: 22}, Result{Before: Bytes("\x02")})
 		do(b, Request{Key: "k", ID: 4}, Result{Before: Bytes("two")})
 		do(c, Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("one"), Write: Bytes("two")}, Result{Before: Bytes("one"), Swapped: true})

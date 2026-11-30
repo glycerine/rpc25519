@@ -20,7 +20,7 @@ type fixture struct {
 func newFixture(t testing.TB, ids ...string) *fixture {
 	t.Helper()
 	f := &fixture{now: time.Unix(100, 0), nodes: map[string]*Replica{}}
-	f.v = Roster{tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 1, CzarLeaseUntilTm: f.now.Add(time.Minute)}, map[string]string{}}
+	f.v = Roster{View: tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 1, CzarLeaseUntilTm: f.now.Add(time.Minute)}, Members: map[string]string{}}
 	for _, id := range ids {
 		f.v.Members[id] = id
 	}
@@ -203,7 +203,7 @@ func TestInputBoundaries(t *testing.T) {
 	if ms := r.Tick(); len(ms) != 0 || r.cells[""].tag.Round != math.MaxUint64 {
 		t.Fatal("tag wrapped")
 	}
-	if r.install(Checkpoint{Roster: Roster{f.v.View, map[string]string{"other": "a"}}}) {
+	if r.install(Checkpoint{Roster: Roster{View: f.v.View, Members: map[string]string{"other": "a"}}}) {
 		t.Fatal("roster mismatch")
 	}
 }
@@ -230,7 +230,7 @@ func TestInterruptedHandoff(t *testing.T) {
 	q := Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("pending")}
 	a.Try(q)
 	a.Tick()
-	next := Roster{f.v.View, map[string]string{"b": "b"}}
+	next := Roster{View: f.v.View, Members: map[string]string{"b": "b"}}
 	next.View.WithinCzarVersion++
 	b.Observe(next)
 	a.Observe(next)
@@ -296,7 +296,7 @@ func TestLostFetchAddReplyIsIdempotentAfterHandoff(t *testing.T) {
 func TestActivationRequiresSourceIncarnation(t *testing.T) {
 	f := newFixture(t, "a", "b")
 	r, _ := NewReplica("fresh", 0, func() time.Time { return f.now })
-	next := Roster{f.v.View, map[string]string{"fresh": "a"}}
+	next := Roster{View: f.v.View, Members: map[string]string{"fresh": "a"}}
 	next.View.WithinCzarVersion++
 	r.Observe(next)
 	f.now = next.View.CzarLeaseUntilTm.Add(time.Second)
@@ -314,10 +314,10 @@ func TestActivationRequiresSourceIncarnation(t *testing.T) {
 func TestShadowWitnessCannotLoseVisibleData(t *testing.T) {
 	f := newFixture(t, "a")
 	shadow, _ := NewReplica("b", 0, func() time.Time { return f.now })
-	source := Roster{f.v.View, map[string]string{"a": "a", "b": "b"}}
+	source := Roster{View: f.v.View, Members: map[string]string{"a": "a", "b": "b"}}
 	source.View.WithinCzarVersion++
 	cp := Checkpoint{source, map[string][]Request{"x": {{Key: "x", ID: 1, Kind: Put, Write: Bytes("survived")}}}}
-	target := Roster{source.View, map[string]string{"b": "b"}}
+	target := Roster{View: source.View, Members: map[string]string{"b": "b"}}
 	target.View.WithinCzarVersion++
 	f.now = target.View.CzarLeaseUntilTm.Add(time.Second)
 	shadow.Observe(target)
@@ -373,7 +373,7 @@ func TestCoordinatorCrashCuts(t *testing.T) {
 					c.Deliver(packetTo(t, val, "c", Validate))
 				}
 			}
-			next := Roster{f.v.View, map[string]string{"b": "b", "c": "c"}}
+			next := Roster{View: f.v.View, Members: map[string]string{"b": "b", "c": "c"}}
 			next.View.WithinCzarVersion++
 			b.Observe(next)
 			c.Observe(next)
