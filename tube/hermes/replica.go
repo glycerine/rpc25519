@@ -102,8 +102,7 @@ func (entry LogEntry) swappedOnReplay(before *Value) bool {
 		before.Hlc == 0 && before.Vtyp == 0 && q.Expect.Hlc == 0)
 }
 
-func (entry LogEntry) apply(before *Value, swapped bool) (*Value, Result) {
-	q := entry.Request
+func (q Request) apply(before *Value, version tube.HLC, swapped bool) (*Value, Result) {
 	out := Result{Before: before, Swapped: swapped}
 	if q.Kind.isCAS() && !swapped {
 		return before, out
@@ -111,7 +110,7 @@ func (entry LogEntry) apply(before *Value, swapped bool) (*Value, Result) {
 	if q.Write == nil && q.Kind != FetchAdd {
 		return nil, out
 	}
-	next := &Value{Key: q.Key, Hlc: entry.Hlc}
+	next := &Value{Key: q.Key, Hlc: version}
 	if q.Write != nil {
 		next.Value, next.Vtyp = q.Write.Value, q.Write.Vtyp
 	}
@@ -176,7 +175,7 @@ func (r *Replica) load(c *cell, log []LogEntry) {
 
 func (r *Replica) replay(c *cell, entry LogEntry) {
 	r.clock = max(r.clock, entry.Hlc)
-	c.value, c.receipts[entry.Request.ID] = entry.apply(c.value, entry.swappedOnReplay(c.value))
+	c.value, c.receipts[entry.Request.ID] = entry.Request.apply(c.value, entry.Hlc, entry.swappedOnReplay(c.value))
 }
 
 // drain runs whenever a value becomes readable, before admitting another
@@ -424,7 +423,7 @@ func (r *Replica) drive(c *cell, key string) []Message {
 		}
 		prevLen := len(c.log)
 		c.log = append(slices.Clip(c.log), entry)
-		c.value, c.receipts[chosen.ID] = entry.apply(c.value, swapped)
+		c.value, c.receipts[chosen.ID] = chosen.apply(c.value, entry.Hlc, swapped)
 		if !r.persist(key, prevLen, prevLen, c) {
 			return nil
 		}
