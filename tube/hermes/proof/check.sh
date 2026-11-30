@@ -13,6 +13,8 @@ import Admission
 import O3
 #print axioms Hermes.O3.publish_refines
 #print axioms Hermes.Admission.rmw_live
+#print axioms Hermes.Client.compact_successor
+#print axioms Hermes.Client.only_current_base_can_win
 #print axioms Hermes.Client.linearizable
 #print axioms Hermes.Client.network_linearizable
 #print axioms Hermes.Admission.eventually_applied

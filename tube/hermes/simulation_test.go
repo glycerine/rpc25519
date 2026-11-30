@@ -2,6 +2,7 @@ package hermes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"math/rand"
@@ -17,6 +18,7 @@ import (
 )
 
 type pendingCall struct {
+	base *uint64
 	q    Request
 	call int64
 }
@@ -53,7 +55,9 @@ func (s *simulation) event(format string, args ...any) {
 func lastObserved(history []porc.Operation, key string) *Value {
 	for i := len(history) - 1; i >= 0; i-- {
 		if history[i].Input.(Request).Key == key {
-			return history[i].Output.(Result).Before
+			if got, ok := history[i].Output.(Result); ok {
+				return got.Before
+			}
 		}
 	}
 	return nil
@@ -69,7 +73,7 @@ func (s *simulation) call(i int) {
 		q.Expect = &Value{Key: q.Key, Value: []byte{byte(s.rng.Intn(4))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 	}
 	s.event("call client=%d req=%+v", i, q)
-	s.users[i] = &pendingCall{q, s.serial}
+	s.users[i] = &pendingCall{q: q, call: s.serial}
 }
 
 func (s *simulation) try(i int, id string, lose bool) {
@@ -78,15 +82,32 @@ func (s *simulation) try(i int, id string, lose bool) {
 		return
 	}
 	r := s.nodes[id]
-	got, done, err := r.Try(u.q)
+	if u.q.Kind != Read && u.base == nil {
+		rev, ok := r.revision(u.q.Key)
+		if !ok {
+			return
+		}
+		u.base = &rev
+	}
+	got, done, err := r.try(u.q, u.base)
 	s.event("try %d at %s done=%t lost=%t", u.q.ID, id, done, lose)
 	if err == nil && !done {
 		s.wire = append(s.wire, r.admit(u.q.Key)...)
 	}
-	if err != nil || !done || lose {
+	if lose {
 		return
 	}
-	s.ops = append(s.ops, porc.Operation{ClientId: i, Input: u.q, Call: u.call, Output: got, Return: s.serial})
+	var output any = got
+	switch {
+	case errors.Is(err, errConflict):
+		u.base = nil
+		return
+	case errors.Is(err, ErrOutcomeUnknown):
+		output = unknownResult{}
+	case err != nil || !done:
+		return
+	}
+	s.ops = append(s.ops, porc.Operation{ClientId: i, Input: u.q, Call: u.call, Output: output, Return: s.serial})
 	s.users[i] = nil
 }
 
@@ -268,7 +289,7 @@ type registerState struct {
 	version, lowerBound tube.HLC
 }
 
-var registerModel = porc.Model{
+var completedRegisterModel = porc.Model{
 	Init: func() any { return registerState{} },
 	Step: func(state, input, output any) (bool, any) {
 		prev, q, got := state.(registerState), input.(Request), output.(Result)
@@ -297,24 +318,64 @@ var registerModel = porc.Model{
 			return true, prev
 		}
 
-		next := registerState{lowerBound: max(prev.lowerBound, prev.version)}
-		if !conditional && q.Expect != nil {
-			next.lowerBound = max(next.lowerBound, q.Expect.Hlc)
-		}
-		if q.Write != nil {
-			next.present, next.data, next.vtyp = true, string(q.Write.Value), q.Write.Vtyp
-			next.lowerBound = max(next.lowerBound, q.Write.Hlc)
-		}
-		if q.Kind == FetchAdd {
-			delta, old := new(big.Int).SetBytes([]byte(next.data)), new(big.Int).SetBytes([]byte(prev.data))
-			next.present, next.data = true, string(old.Add(old, delta).Bytes())
-			if prev.present {
-				next.vtyp = prev.vtyp
-			}
-		}
-		return true, next
+		return true, updatedRegister(prev, q)
 	},
 }
+
+func updatedRegister(prev registerState, q Request) registerState {
+	next := registerState{lowerBound: max(prev.lowerBound, prev.version)}
+	if !q.Kind.isCAS() && q.Expect != nil {
+		next.lowerBound = max(next.lowerBound, q.Expect.Hlc)
+	}
+	if q.Write != nil {
+		next.present, next.data, next.vtyp = true, string(q.Write.Value), q.Write.Vtyp
+		next.lowerBound = max(next.lowerBound, q.Write.Hlc)
+	}
+	if q.Kind == FetchAdd {
+		delta, old := new(big.Int).SetBytes([]byte(next.data)), new(big.Int).SetBytes([]byte(prev.data))
+		next.present, next.data = true, string(old.Add(old, delta).Bytes())
+		if prev.present {
+			next.vtyp = prev.vtyp
+		}
+	}
+	return next
+}
+
+// A client that lost its reply and finds the receipt superseded can have
+// taken effect zero or one time inside its invocation/return interval.
+type unknownResult struct{}
+
+var registerModel = (&porc.NondeterministicModel{
+	Init: func() []any { return []any{registerState{}} },
+	Step: func(state, input, output any) []any {
+		if _, unknown := output.(unknownResult); !unknown {
+			if ok, next := completedRegisterModel.Step(state, input, output); ok {
+				return []any{next}
+			}
+			return nil
+		}
+		prev, q := state.(registerState), input.(Request)
+		if q.Kind.isCAS() {
+			if prev.present != (q.Expect != nil) {
+				return []any{prev}
+			}
+			if expect := q.Expect; expect != nil {
+				if expect.Vtyp != prev.vtyp || string(expect.Value) != prev.data {
+					return []any{prev}
+				}
+				if q.Kind == CAShlc {
+					if expect.Hlc <= prev.lowerBound || prev.version != 0 && expect.Hlc != prev.version {
+						return []any{prev}
+					}
+					matched := prev
+					matched.version = expect.Hlc
+					return []any{prev, updatedRegister(matched, q)}
+				}
+			}
+		}
+		return []any{prev, updatedRegister(prev, q)}
+	},
+}).ToModel()
 
 func runSeed(t *testing.T, seed int64, steps int) {
 	t.Helper()

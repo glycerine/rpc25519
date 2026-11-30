@@ -140,20 +140,27 @@ func (s *Service) Run(ctx context.Context) error {
 }
 
 // One writer per destination sends the receiver's ACKs directly to peers.
-// Coalesce duplicate queued retries without serializing unrelated links.
+// A stalled link needs only the newest INV, ACK and VAL for each key.
 type wireKey struct {
-	epoch, version int64
-	key            string
-	tag            Tag
-	kind           MessageKind
+	key  string
+	kind MessageKind
 }
 type peerQueue struct {
-	queue   []Message
-	pending map[wireKey]bool
+	queue   []wireKey
+	pending map[wireKey]Message
 }
 
-func messageKey(m Message) wireKey {
-	return wireKey{m.View.CzarLeaseEpoch, m.View.WithinCzarVersion, m.Key, m.Tag, m.Kind}
+func (q *peerQueue) enqueue(m Message) {
+	k := wireKey{m.Key, m.Kind}
+	if old, ok := q.pending[k]; ok {
+		view := m.View.VersionCompare(&old.View)
+		if view < 0 || view == 0 && !m.Tag.after(old.Tag) {
+			return
+		}
+	} else {
+		q.queue = append(q.queue, k)
+	}
+	q.pending[k] = m
 }
 
 func (s *Service) emit(batch []Message) {
@@ -168,16 +175,12 @@ func (s *Service) emit(batch []Message) {
 	for _, m := range batch {
 		q := s.out[m.To]
 		if q == nil {
-			q = &peerQueue{pending: make(map[wireKey]bool)}
+			q = &peerQueue{pending: make(map[wireKey]Message)}
 			s.out[m.To] = q
 			s.writers.Add(1)
 			go s.writePeer(s.sender, m.To, q)
 		}
-		k := messageKey(m)
-		if !q.pending[k] {
-			q.pending[k] = true
-			q.queue = append(q.queue, m)
-		}
+		q.enqueue(m)
 	}
 }
 func (s *Service) writePeer(ctx context.Context, id string, q *peerQueue) {
@@ -189,10 +192,11 @@ func (s *Service) writePeer(ctx context.Context, id string, q *peerQueue) {
 			s.outMu.Unlock()
 			return
 		}
-		m := q.queue[0]
-		q.queue[0] = Message{}
+		k := q.queue[0]
+		m := q.pending[k]
+		q.queue[0] = wireKey{}
 		q.queue = q.queue[1:]
-		delete(q.pending, messageKey(m))
+		delete(q.pending, k)
 		s.outMu.Unlock()
 		v := s.replica.target()
 		if name := v.Members[id]; name != "" && m.View.VersionEqual(&v.View) {
@@ -200,8 +204,8 @@ func (s *Service) writePeer(ctx context.Context, id string, q *peerQueue) {
 		}
 	}
 }
-func (s *Service) localTry(q Request) (Result, bool, error) {
-	res, done, err := s.replica.Try(q)
+func (s *Service) localTry(q Request, base *uint64) (Result, bool, error) {
+	res, done, err := s.replica.try(q, base)
 	if err == nil && !done {
 		s.emit(s.replica.admit(q.Key))
 	}
@@ -209,40 +213,70 @@ func (s *Service) localTry(q Request) (Result, bool, error) {
 }
 
 // CAShlc swaps the value at key if its bytes, Vtyp, and Hlc all match expect.
-// A nil expect matches absence. Retry the same operation with its original id.
+// A nil expect matches absence.
 func (s *Service) CAShlc(ctx context.Context, key string, id uint64, expect, write *Value) (Result, error) {
 	return s.Do(ctx, Request{Key: key, ID: id, Kind: CAShlc, Expect: expect, Write: write})
 }
 
-// Do retries across the current membership until a response arrives or ctx
-// expires. After a timeout retry the same immutable update with its original
-// ID. Each new logical read needs a fresh ID.
+// Do pins automatic update retries to the revision selected on admission.
+// ErrOutcomeUnknown or a timeout may follow a successful mutation. Starting
+// another unpinned call after such an error can perform the mutation again.
 func (s *Service) Do(ctx context.Context, q Request) (Result, error) {
+	return s.do(ctx, q, nil)
+}
+func (s *Service) do(ctx context.Context, q Request, base *uint64) (Result, error) {
 	if err := q.prepare(); err != nil {
 		return Result{}, err
 	}
+	q = q.clone()
+	explicit := base != nil
 	tick := time.NewTicker(s.period)
 	defer tick.Stop()
+	// Only a certified different winner at exactly base+1 proves an attempt
+	// lost. An unpinned caller can then safely start from a fresh revision.
+	finish := func(got Result, done bool, err error) (Result, bool, error) {
+		if errors.Is(err, errConflict) && !explicit {
+			base = nil
+			return Result{}, false, nil
+		}
+		if errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, errConflict) {
+			return Result{}, true, err
+		}
+		return got, done && err == nil, nil
+	}
 	for ctx.Err() == nil {
 		wake := s.replica.changed()
-		if got, done, err := s.localTry(q); err == nil && done {
-			return got, nil
+		if q.Kind != Read && base == nil {
+			if rev, ok := s.replica.revision(q.Key); ok {
+				base = &rev
+			}
+		}
+		if q.Kind == Read || base != nil {
+			if got, done, err := finish(s.localTry(q, base)); done {
+				return got, err
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
 		case <-s.replica.failed:
 			return Result{}, s.replica.storeErr
-		case <-wake: // recheck a locally validated receipt or read
+		case <-wake:
 		case <-tick.C:
 			v := s.replica.target()
 			for _, id := range memberIDs(v) {
 				if id == s.replica.id {
 					continue
 				}
-				got, done, err := s.transport.Call(ctx, v.Routes[id], id, q)
-				if err == nil && done {
-					return got, nil
+				if q.Kind != Read && base == nil {
+					rev, ok := s.transport.revision(ctx, v.Routes[id], id, q.Key)
+					if !ok {
+						continue
+					}
+					base = &rev
+				}
+				if got, done, err := finish(s.transport.Call(ctx, v.Routes[id], id, q, base)); done {
+					return got, err
 				}
 			}
 		}

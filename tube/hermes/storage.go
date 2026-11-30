@@ -1,4 +1,4 @@
-// YogaDB stores the accepted history and materialized value of each register.
+// YogaDB stores the latest accepted state of each register.
 // A durable acceptance can serve as a sealed donor after its incarnation dies.
 package hermes
 
@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/glycerine/greenpack/msgp"
 	"github.com/glycerine/rpc25519/tube"
 	"github.com/glycerine/vfs"
 	"github.com/glycerine/yogadb"
@@ -137,7 +138,7 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 			d.close()
 		}
 	}()
-	d.db, err = yogadb.OpenFlexDB(path, &yogadb.Config{NoDisk: noDisk, DisableBackgroundFlush: noDisk})
+	d.db, err = yogadb.OpenFlexDB(path, &yogadb.Config{NoDisk: noDisk, DisableBackgroundFlush: noDisk, AutoVacuumPct: 0.2})
 	if err != nil {
 		return err
 	}
@@ -148,7 +149,15 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 	}
 	if found {
 		var saved diskView
-		if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&saved); err != nil {
+		dec := gob.NewDecoder(bytes.NewReader(raw))
+		var format uint8
+		legacy := dec.Decode(&format) != nil
+		if legacy {
+			dec = gob.NewDecoder(bytes.NewReader(raw))
+		} else if format != 1 {
+			return fmt.Errorf("unknown Hermes disk format %d", format)
+		}
+		if err := dec.Decode(&saved); err != nil {
 			return err
 		}
 		d.view = saved
@@ -159,7 +168,7 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 		if d.view.Roster.Members[r.id] != "" || slices.Contains(d.view.Joined, r.id) {
 			return errors.New("reopening a Hermes database requires a fresh Tube incarnation")
 		}
-		if err := r.restore(d); err != nil {
+		if err := r.restore(d, legacy); err != nil {
 			return err
 		}
 	} else if d.db.Len() != 0 {
@@ -173,40 +182,88 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 	return nil
 }
 
-func (r *Replica) restore(d *replicaStore) error {
+func (r *Replica) restore(d *replicaStore, legacy bool) error {
 	r.cells = make(map[string]*cell)
-	return d.db.View(func(tx *yogadb.ReadOnlyTx) error {
-		var decodeErr error
-		tx.AscendRange("h", "i", func(row string, buf []byte, _ uint64, _ yogadb.HLC) bool {
-			var entry LogEntry
-			rest, err := entry.UnmarshalMsg(buf)
-			if err != nil || len(rest) != 0 {
-				decodeErr = fmt.Errorf("invalid Hermes history at %q", row)
-				return false
-			}
-			c := r.cell(entry.Request.Key)
-			if row != historyKey(entry.Request.Key, len(c.log)) {
-				decodeErr = fmt.Errorf("missing or misplaced Hermes history at %q", row)
-				return false
-			}
-			c.log = append(c.log, entry)
-			r.replay(c, entry)
-			return true
-		})
-		if decodeErr != nil {
-			return decodeErr
+	err := d.db.View(func(tx *yogadb.ReadOnlyTx) error {
+		var scanErr error
+		if legacy {
+			tx.AscendRange("h", "i", func(row string, buf []byte, _ uint64, _ yogadb.HLC) bool {
+				var e LogEntry
+				tail, err := e.UnmarshalMsg(buf)
+				if err != nil || len(tail) != 0 {
+					scanErr = fmt.Errorf("invalid Hermes history at %q", row)
+					return false
+				}
+				state := &r.cell(e.Request.Key).state
+				if row != historyKey(e.Request.Key, int(state.Revision)) {
+					scanErr = fmt.Errorf("missing or misplaced Hermes history at %q", row)
+					return false
+				}
+				state.replayLegacy(e)
+				return true
+			})
+		} else {
+			tx.AscendRange("s", "t", func(row string, buf []byte, _ uint64, _ yogadb.HLC) bool {
+				var reader msgp.NilBitsStack
+				key, buf, err := reader.ReadStringBytes(buf)
+				if err != nil || row != "s"+diskKey(key) {
+					scanErr = fmt.Errorf("invalid Hermes metadata key at %q", row)
+					return false
+				}
+				state := &r.cell(key).state
+				tail, err := state.UnmarshalMsg(buf)
+				if err != nil || len(tail) != 0 || !state.validFor(key) {
+					scanErr = fmt.Errorf("invalid Hermes metadata at %q", row)
+					return false
+				}
+				return true
+			})
+		}
+		if scanErr != nil {
+			return scanErr
 		}
 		for key, c := range r.cells {
+			v := c.state.Value
 			buf, found, typ, _, err := tx.Get("v" + diskKey(key))
 			if err != nil {
 				return err
 			}
-			if found != (c.value != nil) || found && (c.value.Vtyp != typ || !bytes.Equal(c.value.Value, buf)) {
-				return fmt.Errorf("Hermes value and history disagree for key %q", key)
+			if found != (v != nil) || found && (v.Key != key || v.Vtyp != typ || legacy && !bytes.Equal(v.Value, buf)) {
+				return fmt.Errorf("Hermes value and metadata disagree for key %q", key)
 			}
+			if found {
+				v.Value = buf
+			}
+			r.clock = max(r.clock, c.state.Clock)
 		}
 		return nil
 	})
+	if err != nil || !legacy {
+		return err
+	}
+
+	// Replace every history and the disk header in one recoverable transaction.
+	err = d.db.Update(func(tx *yogadb.WriteTx) error {
+		for key, c := range r.cells {
+			if err := writeMetadata(tx, key, &c.state); err != nil {
+				return err
+			}
+			for i := uint64(0); i < c.state.Revision; i++ {
+				if err := tx.Delete(historyKey(key, int(i))); err != nil {
+					return err
+				}
+			}
+		}
+		return d.view.save(tx)
+	})
+	if err != nil || len(r.cells) == 0 {
+		return err
+	}
+	if _, err = d.db.VacuumVLOG(); err != nil {
+		return err
+	}
+	_, err = d.db.VacuumKV()
+	return err
 }
 
 func (d *replicaStore) close() {
@@ -234,12 +291,12 @@ func (d *replicaStore) read(key string, current *Value) (*Value, error) {
 
 // The replica mutex orders each durable acceptance before any INV, ACK,
 // validation or client receipt for the accepted candidate.
-func (r *Replica) persist(key string, oldLen, shared int, c *cell) bool {
+func (r *Replica) persist(key string, state *KeyState) bool {
 	if r.disk == nil {
 		return true
 	}
 	err := r.disk.db.Update(func(tx *yogadb.WriteTx) error {
-		return writeCell(tx, key, oldLen, shared, c.log, c.value)
+		return writeCell(tx, key, state)
 	})
 	if err != nil {
 		r.failStore(err)
@@ -266,46 +323,44 @@ func (r *Replica) stop() {
 	r.notify()
 }
 
-// writeCell replaces only the changed suffix. Failed CAS and deletion keep
-// their history rows so a retry can return the exact original receipt.
-func writeCell(tx *yogadb.WriteTx, key string, oldLen, shared int, log []LogEntry, value *Value) error {
-	for i := shared; i < len(log); i++ {
-		if log[i].Request.Key != key {
-			return fmt.Errorf("Hermes log entry belongs to %q, expected %q", log[i].Request.Key, key)
-		}
-		buf, err := log[i].MarshalMsg(nil)
-		if err != nil {
-			return err
-		}
-		if _, err = tx.Put(historyKey(key, i), buf, 0); err != nil {
-			return err
-		}
+// The value bytes and Vtyp live in YogaDB's native value row. The second
+// row carries the Hermes timestamps and the result of the current proposal.
+func writeMetadata(tx *yogadb.WriteTx, key string, state *KeyState) error {
+	meta := *state
+	if v := meta.Value; v != nil {
+		meta.Value = &Value{Key: key, Vtyp: v.Vtyp, Hlc: v.Hlc}
 	}
-	for i := len(log); i < oldLen; i++ {
-		if err := tx.Delete(historyKey(key, i)); err != nil {
-			return err
-		}
+	buf, err := meta.MarshalMsg(msgp.AppendString(nil, key))
+	if err != nil {
+		return err
 	}
-	row := "v" + diskKey(key)
-	if value == nil {
-		return tx.Delete(row)
-	}
-	_, err := tx.Put(row, value.Value, value.Vtyp)
+	_, err = tx.Put("s"+diskKey(key), buf, 0)
 	return err
 }
 
-func sharedHistory(old, next []LogEntry) int {
-	for i := 0; i < min(len(old), len(next)); i++ {
-		if old[i].Hlc != next[i].Hlc || !old[i].Request.equal(next[i].Request) {
-			return i
+func writeCell(tx *yogadb.WriteTx, key string, state *KeyState) error {
+	if state == nil {
+		if err := tx.Delete("s" + diskKey(key)); err != nil {
+			return err
 		}
+	} else if err := writeMetadata(tx, key, state); err != nil {
+		return err
 	}
-	return min(len(old), len(next))
+	row := "v" + diskKey(key)
+	if state == nil || state.Value == nil {
+		return tx.Delete(row)
+	}
+	_, err := tx.Put(row, state.Value.Value, state.Value.Vtyp)
+	return err
 }
 
 func (view diskView) save(tx *yogadb.WriteTx) error {
 	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(view); err != nil {
+	enc := gob.NewEncoder(&buf)
+	if err := enc.Encode(uint8(1)); err != nil {
+		return err
+	}
+	if err := enc.Encode(view); err != nil {
 		return err
 	}
 	_, err := tx.Put("view", buf.Bytes(), 0)
@@ -319,22 +374,15 @@ func (d *replicaStore) install(owner string, roster Roster, old, next map[string
 	view.Owner, view.Roster, view.Joined = owner, roster, nil
 	err := d.db.Update(func(tx *yogadb.WriteTx) error {
 		for key, c := range old {
-			if next[key] == nil && len(c.log) > 0 {
-				if err := writeCell(tx, key, len(c.log), 0, nil, nil); err != nil {
+			if next[key] == nil && c.state.Revision != 0 {
+				if err := writeCell(tx, key, nil); err != nil {
 					return err
 				}
 			}
 		}
 		for key, c := range next {
-			var prev []LogEntry
-			if prior := old[key]; prior != nil {
-				prev = prior.log
-			}
-			shared := sharedHistory(prev, c.log)
-			if shared != len(prev) || shared != len(c.log) {
-				if err := writeCell(tx, key, len(prev), shared, c.log, c.value); err != nil {
-					return err
-				}
+			if err := writeCell(tx, key, &c.state); err != nil {
+				return err
 			}
 		}
 		return view.save(tx)

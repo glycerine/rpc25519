@@ -186,6 +186,46 @@ theorem simulation {o req} {s t : Concrete N} {h ev} (m : Matches o req s h)
     · exact Or.inl op
     · exact m.done k old
 
+/-- The log is a specification witness. The concrete register retains only
+    its materialized value, its revision and the reply at its head. -/
+structure Head where
+  val : Nat
+  revision : Nat
+  last : Option (Nat × Result)
+  deriving DecidableEq
+
+def compact (req : Nat → Op) : Log → Head
+  | [] => ⟨0, 0, none⟩
+  | id :: prior =>
+    let (v, r) := applyOp (req id) (value req prior)
+    ⟨v, prior.length + 1, some (id, r)⟩
+
+def advance (req : Nat → Op) (id : Nat) (h : Head) : Head :=
+  let (v, r) := applyOp (req id) h.val
+  ⟨v, h.revision + 1, some (id, r)⟩
+
+theorem compact_successor (req : Nat → Op) (id : Nat) (prior : Log) :
+    advance req id (compact req prior) = compact req (id :: prior) := by
+  cases prior <;> rfl
+
+/-- winner b names the unique certified successor of base revision b.
+    An invocation can change its base only after learning a different ID
+    occupies that slot. A timeout or a later revision supplies no such proof. -/
+inductive Attempts (winner : Nat → Nat) (id : Nat) : Nat → List Nat → Prop
+  | start (base) : Attempts winner id base []
+  | rebase {base retired} (next) : Attempts winner id base retired →
+      winner base ≠ id → Attempts winner id next (base :: retired)
+
+theorem only_current_base_can_win {winner id base retired}
+    (attempts : Attempts winner id base retired) {b}
+    (issued : b ∈ base :: retired) (won : winner b = id) : b = base := by
+  induction attempts with
+  | start => simpa using issued
+  | rebase next _ lost ih =>
+    rcases List.mem_cons.mp issued with eq | older
+    · exact eq
+    · exact False.elim (lost ((ih older) ▸ won))
+
 end Hermes.Client
 
 namespace Hermes.Client

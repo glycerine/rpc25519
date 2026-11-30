@@ -32,6 +32,12 @@ type Request struct {
 	Write  *Value `zid:"4"`
 }
 
+// PeerRequest pins a forwarded update to one observed revision.
+type PeerRequest struct {
+	Command  Request `zid:"0"`
+	Revision *uint64 `zid:"1"`
+}
+
 type Result struct {
 	Before  *Value `zid:"0"`
 	Swapped bool   `zid:"1"`
@@ -47,8 +53,7 @@ type KeyState struct {
 	Reply    Result   `zid:"4"`
 }
 
-// LogEntry records the origin-assigned version alongside the original command.
-// Replaying a receipt must never consult the clock.
+// LogEntry decodes the command records in older databases and checkpoints.
 type LogEntry struct {
 	Request Request  `zid:"0"`
 	Hlc     tube.HLC `zid:"1"` // Zero for a failed CAS or a legacy entry predating write versions.
@@ -68,18 +73,25 @@ const (
 )
 
 type Message struct {
-	View tube.RMVersionTuple `zid:"0"`
-	From string              `zid:"1"`
-	To   string              `zid:"2"`
-	Key  string              `zid:"3"`
-	Kind MessageKind         `zid:"4"`
-	Tag  Tag                 `zid:"5"`
-	State *KeyState          `zid:"6"`
+	View  tube.RMVersionTuple `zid:"0"`
+	From  string              `zid:"1"`
+	To    string              `zid:"2"`
+	Key   string              `zid:"3"`
+	Kind  MessageKind         `zid:"4"`
+	Tag   Tag                 `zid:"5"`
+	State *KeyState           `zid:"6"`
 }
 
 // SnapshotReply distinguishes an uninstalled shadow from an empty sealed donor.
 type SnapshotReply struct {
+	Available   bool                 `zid:"0"`
+	Uninstalled bool                 `zid:"1"`
+	Keys        map[string]*KeyState `zid:"2"`
+}
+
+// LegacySnapshotReply is read only for handoff from a pre-compaction donor.
+type LegacySnapshotReply struct {
 	Available   bool                  `zid:"0"`
 	Uninstalled bool                  `zid:"1"`
-	Keys        map[string]*KeyState `zid:"2"`
+	Keys        map[string][]LogEntry `zid:"2"`
 }

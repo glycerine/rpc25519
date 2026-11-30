@@ -90,13 +90,42 @@ func (s *tubeStore) Load(ctx context.Context) (Checkpoint, int64, error) {
 	return cp, t.VersionRead, nil
 }
 
-const checkpointFormat uint8 = 1
+const checkpointFormat uint8 = 2
+
+func compactLogs(logs map[string][]LogEntry) (map[string]*KeyState, error) {
+	keys := make(map[string]*KeyState, len(logs))
+	for key, log := range logs {
+		state := new(KeyState)
+		for _, entry := range log {
+			if entry.Request.Key != key {
+				return nil, fmt.Errorf("misplaced legacy entry for %q", key)
+			}
+			state.replayLegacy(entry)
+		}
+		if state.Revision != 0 {
+			keys[key] = state
+		}
+	}
+	return keys, nil
+}
 
 func decodeCheckpoint(data []byte) (Checkpoint, error) {
 	var cp Checkpoint
 	dec := gob.NewDecoder(bytes.NewReader(data))
 	var format uint8
 	if err := dec.Decode(&format); err == nil {
+		if format == 1 {
+			var old struct {
+				Roster Roster
+				Keys   map[string][]LogEntry
+			}
+			if err := dec.Decode(&old); err != nil {
+				return cp, err
+			}
+			cp.Roster = old.Roster
+			cp.Keys, err = compactLogs(old.Keys)
+			return cp, err
+		}
 		if format != checkpointFormat {
 			return cp, fmt.Errorf("unsupported Hermes checkpoint format %d", format)
 		}
@@ -128,13 +157,15 @@ func decodeCheckpoint(data []byte) (Checkpoint, error) {
 		return &Value{Key: key, Value: []byte(v.Data)}
 	}
 	cp.Roster = old.Roster
-	cp.Keys = make(map[string][]LogEntry, len(old.Keys))
+	cp.Keys = make(map[string]*KeyState, len(old.Keys))
 	for key, log := range old.Keys {
-		entries := make([]LogEntry, len(log))
-		for i, q := range log {
-			entries[i].Request = Request{Key: q.Key, ID: q.ID, Kind: q.Kind, Expect: value(q.Key, q.Expect), Write: value(q.Key, q.Write)}
+		state := new(KeyState)
+		for _, q := range log {
+			state.replayLegacy(LogEntry{Request: Request{Key: q.Key, ID: q.ID, Kind: q.Kind, Expect: value(q.Key, q.Expect), Write: value(q.Key, q.Write)}})
 		}
-		cp.Keys[key] = entries
+		if state.Revision != 0 {
+			cp.Keys[key] = state
+		}
 	}
 	return cp, nil
 }
@@ -190,9 +221,11 @@ func (r *Replica) snapshot(source tube.RMVersionTuple) SnapshotReply {
 
 // Caller holds r.mu and has established that the source is sealed.
 func (r *Replica) acceptedSnapshot() SnapshotReply {
-	keys := make(map[string][]LogEntry, len(r.cells))
+	keys := make(map[string]*KeyState, len(r.cells))
 	for k, c := range r.cells {
-		keys[k] = cloneLog(c.log)
+		if c.state.Revision != 0 {
+			keys[k] = c.state.clone()
+		}
 	}
 	return SnapshotReply{Available: true, Keys: keys}
 }

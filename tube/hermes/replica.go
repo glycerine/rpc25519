@@ -9,7 +9,6 @@ import (
 	"maps"
 	"math"
 	"math/big"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -137,62 +136,90 @@ type Roster struct {
 
 type Checkpoint struct {
 	Roster Roster
-	Keys   map[string][]LogEntry
+	Keys   map[string]*KeyState
 }
 
 type cell struct {
-	tag      Tag
-	valid    bool
-	log      []LogEntry
-	value    *Value
-	receipts map[uint64]Result
-	acks     map[string]bool
-	early    map[Tag]map[string]bool
-	pending  map[uint64]Request
-	answers  map[uint64]Result
+	tag     Tag
+	valid   bool
+	state   KeyState
+	acks    map[string]bool
+	early   map[Tag]map[string]bool
+	pending map[uint64]PeerRequest
+	answers map[uint64]Result
 }
 
 func newCell() *cell {
-	return &cell{valid: true, pending: make(map[uint64]Request), answers: make(map[uint64]Result), receipts: make(map[uint64]Result)}
+	return &cell{valid: true, pending: make(map[uint64]PeerRequest), answers: make(map[uint64]Result)}
 }
 
-func cloneLog(log []LogEntry) []LogEntry {
-	cp := slices.Clone(log)
-	for i := range cp {
-		cp[i].Request = cp[i].Request.clone()
+func (s KeyState) clone() *KeyState {
+	s.Value = s.Value.clone()
+	s.Reply = s.Reply.clone()
+	return &s
+}
+
+func (s *KeyState) validFor(key string) bool {
+	if s == nil || s.Revision == 0 {
+		return false
 	}
-	return cp
-}
-
-func (r *Replica) load(c *cell, log []LogEntry) {
-	c.log = cloneLog(log)
-	c.value = nil
-	c.receipts = make(map[uint64]Result, len(log))
-	for _, entry := range c.log {
-		r.replay(c, entry)
+	for _, value := range [2]*Value{s.Value, s.Reply.Before} {
+		if value != nil && (value.Key != key || value.Hlc > s.Clock) {
+			return false
+		}
 	}
+	return true
 }
 
-func (r *Replica) replay(c *cell, entry LogEntry) {
-	r.clock = max(r.clock, entry.Hlc)
-	c.value, c.receipts[entry.Request.ID] = entry.Request.apply(c.value, entry.Hlc, entry.swappedOnReplay(c.value))
+// replayLegacy is used only while importing pre-compaction databases and checkpoints.
+func (s *KeyState) replayLegacy(entry LogEntry) {
+	s.Value, s.Reply = entry.Request.apply(s.Value, entry.Hlc, entry.swappedOnReplay(s.Value))
+	s.Clock = max(s.Clock, entry.Hlc)
+	s.ID = entry.Request.ID
+	s.Revision++
+}
+
+func (s *KeyState) receipt(id uint64) (Result, bool) {
+	return s.Reply, s.Revision != 0 && s.ID == id
 }
 
 // drain runs whenever a value becomes readable, before admitting another
 // proposal. This matters when a replica only briefly visits Valid.
 func (c *cell) drain() {
 	for id, q := range c.pending {
-		if q.Kind == Read {
-			c.answers[id] = Result{Before: c.value}
+		if q.Command.Kind == Read {
+			c.answers[id] = Result{Before: c.state.Value}
 			delete(c.pending, id)
-		} else if got, ok := c.receipts[id]; ok {
+		} else if got, ok := c.state.receipt(id); ok {
 			c.answers[id] = got
+			delete(c.pending, id)
+		} else if q.Revision != nil && *q.Revision < c.state.Revision {
 			delete(c.pending, id)
 		}
 	}
 }
 
 var ErrUnavailable = errors.New("replica has no active leased data view")
+
+// errConflict means another operation won the requested revision. The
+// caller can issue a new attempt because this one could not have taken effect.
+var errConflict = errors.New("a different update won the requested Hermes revision")
+
+// ErrOutcomeUnknown means subsequent updates replaced the only receipt.
+var ErrOutcomeUnknown = errors.New("Hermes update outcome is unknown")
+
+func (r *Replica) revision(key string) (uint64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.open() {
+		return 0, false
+	}
+	c := r.cells[key]
+	if c == nil {
+		return 0, true
+	}
+	return c.state.Revision, c.valid
+}
 
 // Replica serializes membership, application calls, timers and deliveries.
 // Incarnation must be the local Tube peer ID and must change on restart.
@@ -269,9 +296,13 @@ func (r *Replica) install(cp Checkpoint) error {
 		return ErrUnavailable
 	}
 	cells := make(map[string]*cell, len(cp.Keys))
-	for key, log := range cp.Keys {
+	for key, state := range cp.Keys {
 		c := newCell()
-		r.load(c, log)
+		if !state.validFor(key) {
+			return fmt.Errorf("invalid Hermes checkpoint state for key %q", key)
+		}
+		c.state = *state.clone()
+		r.clock = max(r.clock, state.Clock)
 		cells[key] = c
 	}
 	v = copyRoster(v)
@@ -309,8 +340,12 @@ func (r *Replica) cell(k string) *cell {
 }
 
 // Try samples a leased local read or receipt. Pending work is driven by Tick.
-// A live client repeats Try with the same request across the current roster.
+// Service.Do binds retries across replicas to the original revision.
 func (r *Replica) Try(q Request) (Result, bool, error) {
+	return r.try(q, nil)
+}
+
+func (r *Replica) try(q Request, base *uint64) (Result, bool, error) {
 	if err := q.prepare(); err != nil {
 		return Result{}, false, err
 	}
@@ -324,7 +359,7 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 	}
 	c := r.cell(q.Key)
 	prior, pending := c.pending[q.ID]
-	if pending && !prior.equal(q) {
+	if pending && !prior.Command.equal(q) {
 		return Result{}, false, fmt.Errorf("request ID %d reused", q.ID)
 	}
 	if got, ok := c.answers[q.ID]; ok {
@@ -333,9 +368,9 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 	}
 	if q.Kind == Read {
 		if c.valid {
-			got := Result{Before: c.value}
+			got := Result{Before: c.state.Value}
 			if r.disk != nil {
-				value, err := r.disk.read(q.Key, c.value)
+				value, err := r.disk.read(q.Key, c.state.Value)
 				if err != nil {
 					r.failStore(err)
 					return Result{}, false, r.storeErr
@@ -348,12 +383,21 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 			return got.clone(), true, nil
 		}
 	} else if c.valid {
-		if got, ok := c.receipts[q.ID]; ok {
+		if got, ok := c.state.receipt(q.ID); ok {
 			return got.clone(), true, nil
+		}
+		if base != nil && *base != c.state.Revision {
+			if *base > c.state.Revision {
+				return Result{}, false, ErrUnavailable
+			}
+			if c.state.Revision-*base == 1 {
+				return Result{}, false, errConflict
+			}
+			return Result{}, false, ErrOutcomeUnknown
 		}
 	}
 	if !pending {
-		c.pending[q.ID] = q.clone()
+		c.pending[q.ID] = PeerRequest{Command: q.clone(), Revision: base}
 	}
 	return Result{}, false, nil
 }
@@ -361,7 +405,7 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 func (r *Replica) packet(c *cell, key, to string, kind MessageKind) Message {
 	m := Message{View: r.data.View, Key: key, From: r.id, To: to, Kind: kind, Tag: c.tag}
 	if kind == Invalidate {
-		m.Log = cloneLog(c.log)
+		m.State = c.state.clone()
 	}
 	return m
 }
@@ -397,17 +441,20 @@ func (r *Replica) drive(c *cell, key string) []Message {
 		var chosen Request
 		found := false
 		for _, q := range c.pending {
-			if !found || q.ID < chosen.ID {
-				chosen = q
+			if q.Revision != nil && *q.Revision != c.state.Revision {
+				continue
+			}
+			if !found || q.Command.ID < chosen.ID {
+				chosen = q.Command
 				found = true
 			}
 		}
-		if !found || c.tag.Round == math.MaxUint64 {
+		if !found || c.tag.Round == math.MaxUint64 || c.state.Revision == math.MaxUint64 {
 			return nil
 		}
-		entry := LogEntry{Request: chosen}
+		var version tube.HLC
 		conditional := chosen.Kind.isCAS()
-		swapped := conditional && chosen.matches(c.value)
+		swapped := conditional && chosen.matches(c.state.Value)
 		if !conditional || swapped {
 			if r.clock == math.MaxInt64 {
 				return nil
@@ -419,12 +466,11 @@ func (r *Replica) drive(c *cell, key string) []Message {
 			if !conditional && chosen.Expect != nil {
 				observed = max(observed, chosen.Expect.Hlc)
 			}
-			entry.Hlc = r.clock.ReceiveMessageWithHLC(observed)
+			version = r.clock.ReceiveMessageWithHLC(observed)
 		}
-		prevLen := len(c.log)
-		c.log = append(slices.Clip(c.log), entry)
-		c.value, c.receipts[chosen.ID] = chosen.apply(c.value, entry.Hlc, swapped)
-		if !r.persist(key, prevLen, prevLen, c) {
+		value, reply := chosen.apply(c.state.Value, version, swapped)
+		c.state = KeyState{Value: value, Clock: max(c.state.Clock, version), ID: chosen.ID, Revision: c.state.Revision + 1, Reply: reply}
+		if !r.persist(key, &c.state) {
 			return nil
 		}
 		c.tag = Tag{c.tag.Round + 1, r.id}
@@ -435,6 +481,7 @@ func (r *Replica) drive(c *cell, key string) []Message {
 		}
 	}
 	if len(c.acks) == len(r.data.Members) {
+		clear(c.answers)
 		c.valid = true
 		r.notify()
 		c.drain()
@@ -481,12 +528,12 @@ func (r *Replica) receive(c *cell, m Message) []Message {
 	switch m.Kind {
 	case Invalidate:
 		if m.Tag.after(c.tag) {
-			if m.Tag.Round == 0 || r.data.Members[m.Tag.Origin] == "" || len(m.Log) == 0 {
+			if m.Tag.Round == 0 || r.data.Members[m.Tag.Origin] == "" || !m.State.validFor(m.Key) {
 				return nil
 			}
-			old := c.log
-			r.load(c, m.Log)
-			if r.disk != nil && !r.persist(m.Key, len(old), sharedHistory(old, c.log), c) {
+			c.state = *m.State.clone()
+			r.clock = max(r.clock, c.state.Clock)
+			if !r.persist(m.Key, &c.state) {
 				return nil
 			}
 			c.tag = m.Tag
@@ -528,6 +575,7 @@ func (r *Replica) receive(c *cell, m Message) []Message {
 		}
 	case Validate:
 		if c.tag == m.Tag && !c.valid {
+			clear(c.answers)
 			c.valid = true
 			r.notify()
 			c.drain()

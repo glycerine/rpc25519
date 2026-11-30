@@ -4,6 +4,7 @@ package hermes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -62,14 +63,39 @@ type simnetResponse struct {
 // update responses. Retry an immutable command at a different replica.
 func simnetClient(ctx context.Context, peers []*Service, dest, client int, q Request, lose bool, clock *atomic.Int64) simnetResponse {
 	out := simnetResponse{op: porc.Operation{ClientId: client, Input: q, Call: clock.Add(1)}}
+	var base *uint64
 	var lost Result
 	checkReceipt := false
 	for ctx.Err() == nil {
+		if q.Kind != Read && base == nil {
+			rev, ok := peers[dest].replica.revision(q.Key)
+			if !ok {
+				dest = (dest + 1) % len(peers)
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			base = &rev
+		}
 		attempt, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
-		got, err := peers[dest].Do(attempt, q)
+		got, err := peers[dest].do(attempt, q, base)
 		cancel()
 		out.attempts++
 		dest = (dest + 1) % len(peers)
+		if errors.Is(err, errConflict) {
+			if checkReceipt {
+				out.err = errors.New("certified update reported a lost race")
+				return out
+			}
+			base = nil
+			continue
+		}
+		if errors.Is(err, ErrOutcomeUnknown) {
+			out.op.Output, out.op.Return = unknownResult{}, clock.Add(1)
+			if checkReceipt {
+				out.op.Output = lost
+			}
+			return out
+		}
 		if err != nil {
 			continue
 		}

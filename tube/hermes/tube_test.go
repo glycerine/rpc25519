@@ -4,6 +4,7 @@ package hermes
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -113,7 +114,7 @@ func checkCircuitO3(t *testing.T, clus *tube.TubeCluster, a, b, c *Service) {
 	v := a.replica.target()
 	for _, dest := range []*Service{b, c} {
 		id := dest.replica.id
-		if _, done, err := a.transport.Call(ctx, v.Routes[id], id, Request{Key: "warm", ID: 1}); !done || err != nil {
+		if _, done, err := a.transport.Call(ctx, v.Routes[id], id, Request{Key: "warm", ID: 1}, nil); !done || err != nil {
 			t.Fatalf("warm circuit to %s: done=%t err=%v", id, done, err)
 		}
 	}
@@ -125,7 +126,7 @@ func checkCircuitO3(t *testing.T, clus *tube.TubeCluster, a, b, c *Service) {
 		}
 	}()
 	q := Request{Key: "o3", ID: 1, Kind: Put, Write: Bytes("binary\xff")}
-	if _, done, err := a.localTry(q); done || err != nil {
+	if _, done, err := a.localTry(q, nil); done || err != nil {
 		t.Fatalf("origin admission: done=%t err=%v", done, err)
 	}
 	read := Request{Key: "o3", ID: 2}
@@ -133,7 +134,7 @@ func checkCircuitO3(t *testing.T, clus *tube.TubeCluster, a, b, c *Service) {
 	// Poll with fresh logical reads until the new value is visible.
 	for i := range 80 {
 		read.ID = uint64(2 + i)
-		got, done, err := c.localTry(read)
+		got, done, err := c.localTry(read, nil)
 		if done && err == nil && resultMatches(q.Key, got, Result{Before: q.Write}) {
 			a.replica.mu.Lock()
 			originValid := a.replica.cell(q.Key).valid
@@ -162,7 +163,7 @@ func checkCircuitReconnect(t *testing.T, clus *tube.TubeCluster, src, dst *Servi
 	dst.member.TubeClient().DropSends(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	q := Request{ID: 100, Key: "k"}
-	_, _, err = peer.Call(ctx, addr, id, q)
+	_, _, err = peer.Call(ctx, addr, id, q, nil)
 	cancel()
 	if healErr := clus.Cfg.RpcCfg.GetSimnet().AllHealthy(true, true); healErr != nil {
 		t.Fatal(healErr)
@@ -179,7 +180,7 @@ func checkCircuitReconnect(t *testing.T, clus *tube.TubeCluster, src, dst *Servi
 	recovery, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	for {
-		got, done, err := peer.Call(recovery, addr, id, q)
+		got, done, err := peer.Call(recovery, addr, id, q, nil)
 		if err == nil && done && resultMatches(q.Key, got, Result{Before: Bytes("two")}) {
 			break
 		}
@@ -188,7 +189,7 @@ func checkCircuitReconnect(t *testing.T, clus *tube.TubeCluster, src, dst *Servi
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if _, _, err := peer.Call(t.Context(), addr, "previous-incarnation", q); err == nil {
+	if _, _, err := peer.Call(t.Context(), addr, "previous-incarnation", q, nil); err == nil {
 		t.Fatal("peer accepted a request for another incarnation at its address")
 	}
 }
@@ -294,8 +295,15 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		if after.Hlc <= stored.Hlc {
 			t.Fatal("new origin assigned a version behind the recovered record")
 		}
-		do(c, miss, Result{Before: stored}) // receipt from before failover
+		// The current receipt survives handoff. Older requests have been retired.
 		do(c, update, Result{Before: stored, Swapped: true})
+		// The missed CAS reply has now been replaced. Repeat the original
+		// transport attempt at a different peer after the view change.
+		base := uint64(1)
+		target := b.replica.target()
+		if _, _, err := b.transport.Call(t.Context(), target.Routes[c.replica.id], c.replica.id, miss, &base); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("superseded forwarded CAS returned %v", err)
+		}
 		do(c, Request{Key: record.Key, ID: 13, Kind: CAShlc, Expect: stored, Write: nil}, Result{Before: after})
 		typeOnly := &Value{Vtyp: 7}
 		zero := &Value{}

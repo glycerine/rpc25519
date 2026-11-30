@@ -30,7 +30,8 @@ func TestCAShlc(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newFixture(t, "a").nodes["a"]
 			if tc.stored != nil {
-				r.load(r.cell("k"), []LogEntry{{Request: Request{Key: "k", ID: 1, Kind: Put, Write: tc.stored}, Hlc: tc.stored.Hlc}})
+				r.cell("k").state = KeyState{Value: tc.stored, Clock: tc.stored.Hlc, Revision: 1, ID: 1}
+				r.clock = tc.stored.Hlc
 			}
 			s := &Service{replica: r, period: time.Second}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -64,7 +65,7 @@ func TestEarlyValidationReplay(t *testing.T) {
 	inv := packetTo(t, invs, "c", Invalidate)
 	early := inv
 	early.Kind = Validate
-	early.Log = nil
+	early.State = nil
 	c.Deliver(early)
 	c.Deliver(inv)
 	if _, done, _ := c.Try(Request{ID: 2}); done {

@@ -2,6 +2,7 @@ package hermes
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"sync"
 	"time"
@@ -15,13 +16,20 @@ import (
 // server address is reused. Each direction reuses its own outbound circuit.
 const servicePrefix = "hermes-"
 
+const snapshotOp = 3 // A read-only request understood by older donors.
+const legacySnapshotReplyOp = 6
+
 const (
-	deliverOp = iota + 1
+	// Opcodes 1 through 6 carried command logs. Separate opcodes prevent
+	// older peers from treating a new snapshot as an empty one.
+	deliverOp = iota + 7
 	tryOp
-	snapshotOp
 	resultOp
 	pendingOp
 	snapshotReplyOp
+	revisionOp
+	conflictOp
+	unknownOp
 )
 
 const circuitTimeout = time.Second
@@ -128,13 +136,27 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 		s.emit(s.replica.Deliver(m))
 		return true
 	case tryOp:
-		var q Request
-		if tail, err := q.UnmarshalMsg(f.Payload); err != nil || len(tail) != 0 {
+		var attempt PeerRequest
+		if tail, err := attempt.UnmarshalMsg(f.Payload); err != nil || len(tail) != 0 {
 			return false
 		}
-		if res, done, e := s.localTry(q); done && e == nil {
+		q := attempt.Command
+		if q.Kind != Read && attempt.Revision == nil {
+			return false
+		}
+		res, done, e := s.localTry(q, attempt.Revision)
+		switch {
+		case errors.Is(e, errConflict):
+			op = conflictOp
+		case errors.Is(e, ErrOutcomeUnknown):
+			op = unknownOp
+		case done && e == nil:
 			op = resultOp
 			reply, err = res.MarshalMsg(nil)
+		}
+	case revisionOp:
+		if revision, ok := s.replica.revision(string(f.Payload)); ok {
+			op, reply = revisionOp, binary.BigEndian.AppendUint64(nil, revision)
 		}
 	case snapshotOp:
 		var v tube.RMVersionTuple
@@ -290,14 +312,29 @@ func (p *circuitPeer) request(ctx context.Context, addr, id string, op int, payl
 	}
 }
 
-func (p *circuitPeer) Call(ctx context.Context, addr, id string, q Request) (r Result, done bool, err error) {
-	b, err := q.MarshalMsg(nil)
+func (p *circuitPeer) revision(ctx context.Context, addr, id, key string) (uint64, bool) {
+	f, err := p.request(ctx, addr, id, revisionOp, []byte(key))
+	if err != nil || f.FragOp != revisionOp || len(f.Payload) != 8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(f.Payload), true
+}
+
+func (p *circuitPeer) Call(ctx context.Context, addr, id string, q Request, base *uint64) (r Result, done bool, err error) {
+	attempt := PeerRequest{Command: q, Revision: base}
+	b, err := attempt.MarshalMsg(nil)
 	if err != nil {
 		return
 	}
 	f, err := p.request(ctx, addr, id, tryOp, b)
 	if err != nil || f.FragOp == pendingOp {
 		return
+	}
+	if f.FragOp == conflictOp {
+		return r, false, errConflict
+	}
+	if f.FragOp == unknownOp {
+		return r, false, ErrOutcomeUnknown
 	}
 	if f.FragOp != resultOp {
 		return r, false, errors.New("unexpected Hermes result fragment")
@@ -314,6 +351,18 @@ func (p *circuitPeer) Snapshot(ctx context.Context, id, addr string, v tube.RMVe
 	f, err := p.request(ctx, addr, id, snapshotOp, b)
 	if err != nil {
 		return
+	}
+	if f.FragOp == legacySnapshotReplyOp {
+		var old LegacySnapshotReply
+		tail, err := old.UnmarshalMsg(f.Payload)
+		if err != nil || len(tail) != 0 {
+			return s, errors.New("invalid legacy Hermes snapshot")
+		}
+		keys, err := compactLogs(old.Keys)
+		if err != nil {
+			return s, err
+		}
+		return SnapshotReply{Available: old.Available, Uninstalled: old.Uninstalled, Keys: keys}, nil
 	}
 	if f.FragOp != snapshotReplyOp {
 		return s, errors.New("unexpected Hermes snapshot fragment")

@@ -3,6 +3,7 @@ package hermes
 import (
 	"bytes"
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"math"
@@ -86,7 +87,7 @@ func TestYogaDBCrashRestart(t *testing.T) {
 		r.Renew(tube.OperatingLeaseRenewal{Vers: source.View, Until: source.View.CzarLeaseUntilTm})
 		// Die after sending the direct O3 ACK but before receiving VAL.
 		m := Message{From: "writer", To: "old", Key: "pending", Kind: Invalidate, View: source.View,
-			Tag: Tag{Round: 1, Origin: "writer"}, Log: []LogEntry{{Request: Request{Key: "pending", ID: 8, Kind: Put, Write: Bytes("accepted")}, Hlc: 123}}}
+			Tag: Tag{Round: 1, Origin: "writer"}, State: &KeyState{ID: 8, Clock: 123, Revision: 1, Value: &Value{Key: "pending", Value: []byte("accepted"), Hlc: 123}}}
 		packetTo(t, r.Deliver(m), "other", Acknowledge)
 		os.Exit(23) // bypass cleanup and YogaDB.Close
 	}
@@ -263,7 +264,11 @@ func TestYogaDBReplaceHistory(t *testing.T) {
 	}
 	deliver := func(round uint64, entries ...LogEntry) {
 		t.Helper()
-		inv := Message{From: "remote", To: "local", View: f.v.View, Tag: Tag{Round: round, Origin: "remote"}, Key: "k", Kind: Invalidate, Log: entries}
+		state := new(KeyState)
+		for _, e := range entries {
+			state.replayLegacy(e)
+		}
+		inv := Message{From: "remote", To: "local", View: f.v.View, Tag: Tag{Round: round, Origin: "remote"}, Key: "k", Kind: Invalidate, State: state}
 		packetTo(t, r.Deliver(inv), "remote", Acknowledge)
 	}
 	first := entry(1, "first")
@@ -273,7 +278,7 @@ func TestYogaDBReplaceHistory(t *testing.T) {
 
 	fresh := diskReplica(t, dir, "fresh", &f.now)
 	c := fresh.cells["k"]
-	if c == nil || len(c.log) != 2 || c.log[1].Request.ID != 4 || !c.value.Equal(&Value{Key: "k", Value: []byte("winner"), Hlc: 4}) {
+	if c == nil || c.state.Revision != 2 || c.state.ID != 4 || !c.state.Value.Equal(&Value{Key: "k", Value: []byte("winner"), Hlc: 4}) {
 		t.Fatal("reopen restored a superseded history", c)
 	}
 	next := Roster{View: f.v.View, Members: map[string]string{"fresh": "replacement"}}
@@ -282,4 +287,130 @@ func TestYogaDBReplaceHistory(t *testing.T) {
 	if err := fresh.reconcile(t.Context(), &memoryStore{}, nil); err == nil || fresh.storeErr == nil {
 		t.Fatal("empty Tube store overwrote an installed disk")
 	}
+}
+
+func TestBoundedStateAndExpiredAttempt(t *testing.T) {
+	f := newFixture(t, "a")
+	r := f.nodes["a"]
+	if err := r.openStore("test", "cluster", "table", true); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.stop)
+	if err := r.disk.install(r.id, f.v, nil, r.cells); err != nil {
+		t.Fatal(err)
+	}
+	const key = "hot"
+	base := uint64(0)
+	first := Request{ID: 1, Key: key, Kind: FetchAdd, Write: Bytes("\x01")}
+	diskOp(t, r, first)
+	encoded := func() (int, int) {
+		c := r.cell(key)
+		inv := r.packet(c, key, "b", Invalidate)
+		b, err := inv.MarshalMsg(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp := r.acceptedSnapshot()
+		s, err := cp.MarshalMsg(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(b), len(s)
+	}
+	for i := uint64(2); i <= 4; i++ {
+		diskOp(t, r, Request{Key: key, ID: i, Kind: Put, Write: Bytes("x")})
+	}
+	beforeINV, beforeCP := encoded()
+	for i := uint64(5); i <= 1024; i++ {
+		diskOp(t, r, Request{Key: key, ID: i, Kind: Put, Write: Bytes("x")})
+	}
+	afterINV, afterCP := encoded()
+	if afterINV > beforeINV+16 || afterCP > beforeCP+16 || r.disk.db.Len() != 3 {
+		t.Fatalf("after 1024 writes: INV %d -> %d, snapshot %d -> %d, rows %d", beforeINV, afterINV, beforeCP, afterCP, r.disk.db.Len())
+	}
+	if c := r.cell(key); len(c.answers) != 0 || len(c.pending) != 0 {
+		t.Fatal("retained completed client calls")
+	}
+	if _, done, err := r.try(first, &base); done || !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("expired attempt done=%t err=%v", done, err)
+	}
+	requireResult(t, r, Request{Key: key, ID: 2000}, Result{Before: Bytes("x")})
+	stale := Request{Key: key, ID: 1025, Kind: FetchAdd, Write: Bytes("\x01")}
+	revision := uint64(1023)
+
+	if _, done, err := r.try(stale, &revision); done || !errors.Is(err, errConflict) {
+		t.Fatalf("losing attempt done=%t err=%v", done, err)
+	}
+}
+
+func TestCompactLegacyDiskAndCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(100, 0)
+	f := newFixture(t, "old")
+	q := Request{Key: "hot", Kind: Put, ID: 1, Write: &Value{Value: []byte("first"), Vtyp: 19}}
+	log := []LogEntry{{Request: q, Hlc: 30}, {Request: Request{Key: q.Key, ID: 2, Kind: CAS, Expect: Bytes("wrong")}}}
+	var view, checkpoint bytes.Buffer
+	owner := diskView{Owner: "old", Cluster: "cluster", Tablespace: "table", Roster: f.v}
+	if err := gob.NewEncoder(&view).Encode(owner); err != nil {
+		t.Fatal(err)
+	}
+	enc := gob.NewEncoder(&checkpoint)
+	if err := enc.Encode(uint8(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Encode(struct {
+		Roster Roster
+		Keys   map[string][]LogEntry
+	}{f.v, map[string][]LogEntry{q.Key: log}}); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := decodeCheckpoint(checkpoint.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hermes.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := yogadb.OpenFlexDB(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.AllowReads()
+	err = db.Update(func(tx *yogadb.WriteTx) error {
+		for i, e := range log {
+			raw, err := e.MarshalMsg(nil)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Put(historyKey(q.Key, i), raw, 0); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Put("v"+diskKey(q.Key), q.Write.Value, q.Write.Vtyp); err != nil {
+			return err
+		}
+		_, err := tx.Put("view", view.Bytes(), 0)
+		return err
+	})
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(id string) {
+		r := diskReplica(t, dir, id, &now)
+		defer r.stop()
+		got, want := r.cells[q.Key].state, cp.Keys[q.Key]
+		if got.Revision != 2 || got.ID != 2 || got.Clock != 30 || !got.Value.Equal(want.Value) || !got.Reply.Before.Equal(want.Reply.Before) || got.Reply.Swapped {
+			t.Fatalf("migrated state %+v", got)
+		}
+		if r.disk.db.Len() != 3 {
+			t.Fatalf("legacy rows remain: %d", r.disk.db.Len())
+		}
+		_, found, _, _, err := r.disk.db.Get(historyKey(q.Key, 0))
+		if err != nil || found {
+			t.Fatal("retained history row", err)
+		}
+	}
+	check("fresh")
+	check("next")
 }

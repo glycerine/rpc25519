@@ -127,10 +127,10 @@ func TestEarlyVotesDoNotValidateMissingPayload(t *testing.T) {
 	}
 	c.Deliver(packetTo(t, f.nodes["d"].Deliver(packetTo(t, msgs, "d", Invalidate)), "c", Acknowledge))
 	requireResult(t, c, q, Result{})
-	m.Log[0].Request.Write.Value[0] = 'X'
+	m.State.Value.Value[0] = 'X'
 	c.Deliver(m)
 	requireResult(t, c, Request{Key: "k", ID: 5}, Result{Before: Bytes("new")})
-	if !bytes.Equal(a.cell("k").value.Value, []byte("new")) {
+	if !bytes.Equal(a.cell("k").state.Value.Value, []byte("new")) {
 		t.Fatal("outbound INV aliased the origin's record")
 	}
 }
@@ -146,7 +146,6 @@ func TestSingleMemberReceiptsAndLeaseBinding(t *testing.T) {
 	r.Try(fail)
 	r.Tick()
 	requireResult(t, r, fail, Result{Before: Bytes("")})
-	requireResult(t, r, q, Result{Swapped: true})
 	f.now = f.v.View.CzarLeaseUntilTm
 	if _, _, err := r.Try(q); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("served at expiry")
@@ -163,7 +162,7 @@ func TestSingleMemberReceiptsAndLeaseBinding(t *testing.T) {
 		t.Fatal("new member served before transfer")
 	}
 	snap := r.snapshot(f.v.View)
-	if !snap.Available || len(snap.Keys[""]) != 2 {
+	if !snap.Available || snap.Keys[""].Revision != 2 {
 		t.Fatal(snap)
 	}
 	if err := r.install(Checkpoint{next, snap.Keys}); err != nil {
@@ -171,7 +170,7 @@ func TestSingleMemberReceiptsAndLeaseBinding(t *testing.T) {
 	}
 	r.Observe(f.v)
 	r.Renew(tube.OperatingLeaseRenewal{Vers: f.v.View, Until: f.now.Add(time.Hour)})
-	requireResult(t, r, q, Result{Swapped: true})
+	requireResult(t, r, fail, Result{Before: Bytes("")})
 	if err := r.install(Checkpoint{Roster: next}); err == nil {
 		t.Fatal("duplicate installation erased data")
 	}
@@ -321,14 +320,16 @@ func TestReplayPreservesPriorCASDecision(t *testing.T) {
 	oldSuccess := Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("same"), Write: record}
 	// First a version-sensitive CAS failed. A later bytes-only CAS succeeded
 	// with expected type zero against stored type seven.
-	r.load(r.cell("k"), []LogEntry{
+	for _, entry := range []LogEntry{
 		{Request: Request{Key: "k", ID: 1, Kind: Put, Write: record}, Hlc: 123},
 		{Request: oldFailure},
 		{Request: oldSuccess, Hlc: 124},
-	})
+	} {
+		r.cell("k").state.replayLegacy(entry)
+		r.clock = r.cell("k").state.Clock
+	}
 	want := record.clone()
 	want.Hlc = 123
-	requireResult(t, r, oldFailure, Result{Before: want})
 	requireResult(t, r, oldSuccess, Result{Before: want, Swapped: true})
 	want.Hlc = 124
 	fresh := oldSuccess
@@ -366,12 +367,12 @@ func TestReadOriginalCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := newFixture(t, "a").nodes["a"]
-	r.load(r.cell("k"), cp.Keys["k"])
+	r.cell("k").state = *cp.Keys["k"].clone()
 	got, done, err := r.Try(Request{Key: "k", ID: 3})
 	if err != nil || !done || !got.Before.Equal(&Value{Key: "k", Value: []byte{0, 0xff}}) {
 		t.Fatalf("legacy record %+v, %v", got.Before, err)
 	}
-	if prior := r.cell("k").receipts[2]; !prior.Swapped || !prior.Before.Equal(&Value{Key: "k"}) {
+	if prior := r.cell("k").state.Reply; !prior.Swapped || !prior.Before.Equal(&Value{Key: "k"}) {
 		t.Fatal("legacy CAS receipt lost its present empty value")
 	}
 }
@@ -419,7 +420,7 @@ func TestInterruptedHandoff(t *testing.T) {
 	if err := b.reconcile(ctx, store, fetch); err != nil {
 		t.Fatal(err)
 	}
-	if log := store.cp.Keys["k"]; len(log) != 1 || !log[0].Request.equal(q) || log[0].Hlc == 0 {
+	if state := store.cp.Keys["k"]; state == nil || state.ID != q.ID || state.Clock == 0 || !bytes.Equal(state.Value.Value, q.Write.Value) {
 		t.Fatal(store.cp)
 	}
 }
@@ -436,7 +437,7 @@ func TestO3QueuedWriterStartsOnLastPeerACK(t *testing.T) {
 	}
 	votes := b.Deliver(packetTo(t, inv, "b", Invalidate))
 	next := packetTo(t, c.Deliver(packetTo(t, votes, "c", Acknowledge)), "a", Invalidate)
-	if next.Tag != (Tag{2, "c"}) || len(next.Log) != 2 || !next.Log[1].Request.equal(second) {
+	if next.Tag != (Tag{2, "c"}) || next.State.Revision != 2 || next.State.ID != second.ID {
 		t.Fatal(next)
 	}
 }
@@ -484,7 +485,7 @@ func TestShadowWitnessCannotLoseVisibleData(t *testing.T) {
 	shadow, _ := NewReplica("b", 0, func() time.Time { return f.now })
 	source := Roster{View: f.v.View, Members: map[string]string{"a": "a", "b": "b"}}
 	source.View.WithinCzarVersion++
-	cp := Checkpoint{source, map[string][]LogEntry{"x": {{Request: Request{Key: "x", ID: 1, Kind: Put, Write: Bytes("survived")}, Hlc: 12}}}}
+	cp := Checkpoint{source, map[string]*KeyState{"x": {Value: &Value{Key: "x", Value: []byte("survived"), Hlc: 12}, Revision: 1, ID: 1, Clock: 12}}}
 	target := Roster{View: source.View, Members: map[string]string{"b": "b"}}
 	target.View.WithinCzarVersion++
 	f.now = target.View.CzarLeaseUntilTm.Add(time.Second)
