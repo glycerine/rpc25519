@@ -95,8 +95,8 @@ type Czar struct {
 	// won the lease on the {tableSpace}/czar key in Tube).
 	name string
 
-	UpcallMembershipChangeCh chan *PingReply `msg:"-"`
-	OperatingLeaseRenewCh    chan time.Time  `msg:"-"`
+	UpcallMembershipChangeCh chan *PingReply            `msg:"-"`
+	OperatingLeaseRenewCh    chan OperatingLeaseRenewal `msg:"-"`
 
 	t0                 time.Time
 	memberHeartBeatDur time.Duration
@@ -887,7 +887,7 @@ type RMember struct {
 	// changes in membership.
 	UpcallMembershipChangeCh chan *PingReply
 
-	OperatingLeaseRenewCh chan time.Time
+	OperatingLeaseRenewCh chan OperatingLeaseRenewal
 
 	// After Start, wait for Ready.Chan to close before using Czar or
 	// receiving membership updates.
@@ -902,6 +902,22 @@ type RMember struct {
 	Czar *Czar
 
 	Name string
+}
+
+// OperatingLeaseRenewal binds a member's operating deadline to the view
+// used by the grantor. Vers is a value snapshot of the issuing tuple.
+type OperatingLeaseRenewal struct {
+	Vers  RMVersionTuple
+	Until time.Time
+}
+
+func (membr *RMember) publishOperatingLease(vers *RMVersionTuple, until time.Time) bool {
+	select {
+	case membr.Czar.OperatingLeaseRenewCh <- OperatingLeaseRenewal{Vers: *vers, Until: until}:
+		return true
+	case <-membr.Czar.Halt.ReqStop.Chan:
+		return false
+	}
 }
 
 // NewRMember creates a member of the given tableSpace.
@@ -927,7 +943,7 @@ func NewRMember(tableSpace string, cfg *TubeConfig) (rm *RMember) {
 		UpcallMembershipChangeCh: make(chan *PingReply, 10),
 		//UpcallMembershipChangeCh: make(chan *PingReply), // red czar_test.go Test809_lease_epoch_monotone
 
-		OperatingLeaseRenewCh: make(chan time.Time, 10),
+		OperatingLeaseRenewCh: make(chan OperatingLeaseRenewal, 10),
 	}
 	if cfg.isTest {
 		rm.TestingAmCzarCh = make(chan bool, 10)
@@ -1553,13 +1569,8 @@ fullRestart:
 					czar.renewCzarLeaseCh = time.After(czar.renewCzarLeaseDur)
 
 					// tell hermes(czar) node above that their operating lease has renewed.
-					select {
-					case czar.OperatingLeaseRenewCh <- czarTkt.LeaseUntilTm:
-					case <-czar.Halt.ReqStop.Chan:
-						vv("%v shutdown requested", name)
+					if !membr.publishOperatingLease(czar.vers, czarTkt.LeaseUntilTm) {
 						return
-						//default:
-						//	alwaysPrintf("warning ugh! could not send lease renewal to hermes!")
 					}
 
 				case <-czar.Halt.ReqStop.Chan:
@@ -1762,13 +1773,8 @@ fullRestart:
 						det, ok := reply.Members.PeerNames.Get2(czar.myDetail.Det.Name)
 						if ok {
 							until := det.RMemberLeaseUntilTm
-							select {
-							case czar.OperatingLeaseRenewCh <- until:
-							case <-czar.Halt.ReqStop.Chan:
-								vv("%v shutdown requested", name)
+							if !membr.publishOperatingLease(reply.Vers, until) {
 								return
-								//default:
-								//	alwaysPrintf("warning ugh! could not send lease renewal to hermes!")
 							}
 						} else {
 							alwaysPrintf("%v: we are not in our own ping reply; reconnecting", name)
@@ -2321,6 +2327,13 @@ func (membr *RMember) SetAppPeer(peerID, url string) {
 	membr.Czar.appMut.Lock()
 	membr.Czar.appPeerID, membr.Czar.appURL = peerID, url
 	membr.Czar.appMut.Unlock()
+}
+
+// TubeClient returns the membership client after Ready closes. Applications
+// can use independent Tube requests on it while the RMember is running.
+// The RMember owns the client lifecycle and its internal session.
+func (membr *RMember) TubeClient() *TubeNode {
+	return membr.Czar.cli
 }
 
 // AdvertisedHost is the host this member's Tube client listens on,

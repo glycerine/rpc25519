@@ -1,0 +1,410 @@
+package revamp
+
+import (
+	"context"
+	"errors"
+	"math"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/glycerine/rpc25519/tube"
+)
+
+type fixture struct {
+	now   time.Time
+	v     Roster
+	nodes map[string]*Replica
+}
+
+func newFixture(t testing.TB, ids ...string) *fixture {
+	t.Helper()
+	f := &fixture{now: time.Unix(100, 0), nodes: map[string]*Replica{}}
+	f.v = Roster{tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 1, CzarLeaseUntilTm: f.now.Add(time.Minute)}, map[string]string{}}
+	for _, id := range ids {
+		f.v.Members[id] = id
+	}
+	for _, id := range ids {
+		r, err := NewReplica(id, 0, func() time.Time { return f.now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Observe(f.v)
+		r.Renew(tube.OperatingLeaseRenewal{Vers: f.v.View, Until: f.v.View.CzarLeaseUntilTm})
+		if !r.install(Checkpoint{Roster: f.v}) {
+			t.Fatal("genesis")
+		}
+		f.nodes[id] = r
+	}
+	return f
+}
+
+func packetTo(t testing.TB, ms []Message, id string, k MessageKind) Message {
+	t.Helper()
+	for _, m := range ms {
+		if m.To == id && m.Kind == k {
+			return m
+		}
+	}
+	t.Fatalf("missing packet to %s of kind %d in %+v", id, k, ms)
+	return Message{}
+}
+
+func requireResult(t testing.TB, r *Replica, q Request, want Result) {
+	t.Helper()
+	got, done, err := r.Try(q)
+	if err != nil || !done || got != want {
+		t.Fatalf("%s request %+v = %+v, %t, %v; want %+v", r.id, q, got, done, err, want)
+	}
+}
+
+func TestO3ContendingReadBeforeCoordinatorCommit(t *testing.T) {
+	f := newFixture(t, "a", "b", "c")
+	a, b, c := f.nodes["a"], f.nodes["b"], f.nodes["c"]
+	win := Request{Key: "k", ID: 4, Kind: CAS, Write: Bytes("won")}
+	b.Try(win)
+	invs := b.Tick()
+	loser := Request{Key: "k", ID: 3, Kind: CAS, Write: Bytes("lost")}
+	a.Try(loser)
+	old := a.Tick()
+	// The lower sibling can collect C's vote but never B's.
+	c.Deliver(packetTo(t, old, "c", Invalidate))
+	read := Request{Key: "k", ID: 9}
+	if _, done, _ := c.Try(read); done {
+		t.Fatal("Invalid follower returned old data")
+	}
+	c.Deliver(packetTo(t, invs, "c", Invalidate))
+	acks := a.Deliver(packetTo(t, invs, "a", Invalidate))
+	c.Deliver(packetTo(t, acks, "c", Acknowledge))
+	requireResult(t, c, read, Result{Before: Bytes("won")})
+	if _, done, _ := b.Try(win); done {
+		t.Fatal("O3 test accidentally delivered the coordinator certificate")
+	}
+	// C can also start another local RMW before any VAL arrives.
+	c.Try(Request{Key: "k", ID: 10, Kind: CAS, Expect: Bytes("won"), Write: Bytes("next")})
+	next := packetTo(t, c.Tick(), "a", Invalidate)
+	if next.Tag.Round != 2 {
+		t.Fatal(next)
+	}
+}
+
+func TestEarlyVotesDoNotValidateMissingPayload(t *testing.T) {
+	f := newFixture(t, "a", "b", "c", "d")
+	a, c := f.nodes["a"], f.nodes["c"]
+	q := Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("new")}
+	a.Try(q)
+	msgs := a.Tick()
+	bVote := packetTo(t, f.nodes["b"].Deliver(packetTo(t, msgs, "b", Invalidate)), "c", Acknowledge)
+	c.Deliver(bVote)
+	c.Deliver(bVote)
+	requireResult(t, c, Request{Key: "k", ID: 2}, Result{})
+	m := packetTo(t, msgs, "c", Invalidate)
+	c.Deliver(m)
+	if _, done, _ := c.Try(Request{Key: "k", ID: 3}); done {
+		t.Fatal("duplicate voter counted")
+	}
+	stale := bVote
+	stale.From = "d"
+	stale.View.CzarLeaseEpoch--
+	c.Deliver(stale)
+	stale.View = m.View
+	stale.From = "stranger"
+	c.Deliver(stale)
+	if _, done, _ := c.Try(Request{Key: "k", ID: 4}); done {
+		t.Fatal("stale or foreign vote counted")
+	}
+	c.Deliver(packetTo(t, f.nodes["d"].Deliver(packetTo(t, msgs, "d", Invalidate)), "c", Acknowledge))
+	requireResult(t, c, q, Result{})
+	m.Log[0].Write = Bytes("tampered duplicate")
+	c.Deliver(m)
+	requireResult(t, c, Request{Key: "k", ID: 5}, Result{Before: Bytes("new")})
+}
+
+func TestSingleMemberReceiptsAndLeaseBinding(t *testing.T) {
+	f := newFixture(t, "a")
+	r := f.nodes["a"]
+	q := Request{ID: 1, Kind: CAS, Write: Bytes("")}
+	r.Try(q)
+	r.Tick()
+	requireResult(t, r, q, Result{Swapped: true})
+	fail := Request{ID: 2, Kind: CAS, Write: Bytes("bad")}
+	r.Try(fail)
+	r.Tick()
+	requireResult(t, r, fail, Result{Before: Bytes("")})
+	requireResult(t, r, q, Result{Swapped: true})
+	f.now = f.v.View.CzarLeaseUntilTm
+	if _, _, err := r.Try(q); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("served at expiry")
+	}
+	next := f.v
+	next.View.WithinCzarVersion++
+	next.View.CzarLeaseUntilTm = f.now.Add(time.Minute)
+	r.Renew(tube.OperatingLeaseRenewal{Vers: next.View, Until: next.View.CzarLeaseUntilTm})
+	if _, _, err := r.Try(q); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("future grant revived old view")
+	}
+	r.Observe(next)
+	if _, _, err := r.Try(q); !errors.Is(err, ErrUnavailable) {
+		t.Fatal("new member served before transfer")
+	}
+	snap := r.snapshot(f.v.View)
+	if !snap.Available || len(snap.Keys[""]) != 2 {
+		t.Fatal(snap)
+	}
+	if !r.install(Checkpoint{next, snap.Keys}) {
+		t.Fatal("install")
+	}
+	r.Observe(f.v)
+	r.Renew(tube.OperatingLeaseRenewal{Vers: f.v.View, Until: f.now.Add(time.Hour)})
+	requireResult(t, r, q, Result{Swapped: true})
+	if r.install(Checkpoint{Roster: next}) {
+		t.Fatal("duplicate installation erased data")
+	}
+}
+
+func TestDelayedVALAndStaleInv(t *testing.T) {
+	f := newFixture(t, "a", "b", "c")
+	a, b, c := f.nodes["a"], f.nodes["b"], f.nodes["c"]
+	a.Try(Request{ID: 1, Kind: Put, Write: Bytes("a")})
+	inv := a.Tick()
+	bv := b.Deliver(packetTo(t, inv, "b", Invalidate))
+	cv := c.Deliver(packetTo(t, inv, "c", Invalidate))
+	a.Deliver(packetTo(t, bv, "a", Acknowledge))
+	val := packetTo(t, a.Deliver(packetTo(t, cv, "a", Acknowledge)), "c", Validate)
+	a.Try(Request{ID: 2, Kind: Put, Write: Bytes("b")})
+	newer := a.Tick()
+	c.Deliver(packetTo(t, newer, "c", Invalidate))
+	c.Deliver(val)
+	if _, done, _ := c.Try(Request{ID: 3}); done {
+		t.Fatal("old VAL reopened a newer invalidation")
+	}
+	feedback := c.Deliver(packetTo(t, inv, "c", Invalidate))
+	if got := packetTo(t, feedback, "a", Invalidate); got.Tag != newer[0].Tag {
+		t.Fatal(got)
+	}
+}
+
+func TestInputBoundaries(t *testing.T) {
+	f := newFixture(t, "a")
+	r := f.nodes["a"]
+	if _, _, err := r.Try(Request{Kind: 99}); err == nil {
+		t.Fatal("unknown operation")
+	}
+	if _, _, err := r.Try(Request{Write: Value{Data: "invalid"}}); err == nil {
+		t.Fatal("invalid absent value")
+	}
+	q := Request{ID: 10, Kind: Put, Write: Bytes("x")}
+	r.Try(q)
+	q.Write = Bytes("y")
+	if _, _, err := r.Try(q); err == nil {
+		t.Fatal("changed pending command")
+	}
+	r.cells[""].tag = Tag{math.MaxUint64, "a"}
+	if ms := r.Tick(); len(ms) != 0 || r.cells[""].tag.Round != math.MaxUint64 {
+		t.Fatal("tag wrapped")
+	}
+	if r.install(Checkpoint{Roster: Roster{f.v.View, map[string]string{"other": "a"}}}) {
+		t.Fatal("roster mismatch")
+	}
+}
+
+type memoryStore struct {
+	cp      Checkpoint
+	version int64
+	fail    bool
+}
+
+func (m *memoryStore) Load(context.Context) (Checkpoint, int64, error) { return m.cp, m.version, nil }
+func (m *memoryStore) Publish(_ context.Context, v int64, c Checkpoint) error {
+	if v != m.version || m.fail {
+		return errors.New("CAS failed")
+	}
+	m.cp = c
+	m.version++
+	return nil
+}
+
+func TestInterruptedHandoff(t *testing.T) {
+	f := newFixture(t, "a", "b")
+	a, b := f.nodes["a"], f.nodes["b"]
+	q := Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("pending")}
+	a.Try(q)
+	a.Tick()
+	next := Roster{f.v.View, map[string]string{"b": "b"}}
+	next.View.WithinCzarVersion++
+	b.Observe(next)
+	a.Observe(next)
+	store := &memoryStore{cp: Checkpoint{Roster: f.v}, version: 1}
+	fetch := func(_ context.Context, id, name string, v tube.RMVersionTuple) (SnapshotReply, error) {
+		return f.nodes[id].snapshot(v), nil
+	}
+	ctx := context.Background()
+	if err := b.reconcile(ctx, store, fetch); err != nil || store.version != 1 {
+		t.Fatal("expired before barrier")
+	}
+	f.now = next.View.CzarLeaseUntilTm
+	store.fail = true
+	if err := b.reconcile(ctx, store, fetch); err == nil || b.data.View.VersionEqual(&next.View) {
+		t.Fatal("installed losing CAS")
+	}
+	store.fail = false
+	if err := b.reconcile(ctx, store, fetch); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(store.cp.Keys["k"], []Request{q}) {
+		t.Fatal(store.cp)
+	}
+}
+
+func TestO3QueuedWriterStartsOnLastPeerACK(t *testing.T) {
+	f := newFixture(t, "a", "b", "c")
+	a, b, c := f.nodes["a"], f.nodes["b"], f.nodes["c"]
+	a.Try(Request{ID: 1, Kind: Put, Write: Bytes("first")})
+	inv := a.Tick()
+	c.Deliver(packetTo(t, inv, "c", Invalidate))
+	second := Request{ID: 2, Kind: CAS, Expect: Bytes("first"), Write: Bytes("second")}
+	if _, done, _ := c.Try(second); done {
+		t.Fatal("premature RMW")
+	}
+	votes := b.Deliver(packetTo(t, inv, "b", Invalidate))
+	next := packetTo(t, c.Deliver(packetTo(t, votes, "c", Acknowledge)), "a", Invalidate)
+	if next.Tag != (Tag{2, "c"}) || len(next.Log) != 2 || next.Log[1] != second {
+		t.Fatal(next)
+	}
+}
+
+func TestLostFetchAddReplyIsIdempotentAfterHandoff(t *testing.T) {
+	f := newFixture(t, "a")
+	a := f.nodes["a"]
+	first := Request{ID: 1, Kind: FetchAdd, Write: Bytes("\xff")}
+	second := Request{ID: 2, Kind: FetchAdd, Write: Bytes("\x01")}
+	a.Try(first)
+	a.Tick()
+	a.Try(second)
+	a.Tick()
+	requireResult(t, a, second, Result{Before: Bytes("\xff")})
+	next := f.v
+	next.View.CzarLeaseEpoch++
+	a.Observe(next)
+	shadow := a.snapshot(f.v.View)
+	a.install(Checkpoint{next, shadow.Keys})
+	a.Renew(tube.OperatingLeaseRenewal{Vers: next.View, Until: next.View.CzarLeaseUntilTm})
+	requireResult(t, a, second, Result{Before: Bytes("\xff")})
+	requireResult(t, a, Request{ID: 3}, Result{Before: Bytes("\x01\x00")})
+}
+
+func TestActivationRequiresSourceIncarnation(t *testing.T) {
+	f := newFixture(t, "a", "b")
+	r, _ := NewReplica("fresh", 0, func() time.Time { return f.now })
+	next := Roster{f.v.View, map[string]string{"fresh": "a"}}
+	next.View.WithinCzarVersion++
+	r.Observe(next)
+	f.now = next.View.CzarLeaseUntilTm.Add(time.Second)
+	store := &memoryStore{cp: Checkpoint{Roster: f.v}, version: 9}
+	if err := r.reconcile(context.Background(), store, func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error) {
+		return SnapshotReply{}, ErrUnavailable
+	}); err == nil {
+		t.Fatal("fresh incarnation supplied old data")
+	}
+	if store.version != 9 || r.data != nil {
+		t.Fatal("failed handoff changed state")
+	}
+}
+
+func TestShadowWitnessCannotLoseVisibleData(t *testing.T) {
+	f := newFixture(t, "a")
+	shadow, _ := NewReplica("b", 0, func() time.Time { return f.now })
+	source := Roster{f.v.View, map[string]string{"a": "a", "b": "b"}}
+	source.View.WithinCzarVersion++
+	cp := Checkpoint{source, map[string][]Request{"x": {{Key: "x", ID: 1, Kind: Put, Write: Bytes("survived")}}}}
+	target := Roster{source.View, map[string]string{"b": "b"}}
+	target.View.WithinCzarVersion++
+	f.now = target.View.CzarLeaseUntilTm.Add(time.Second)
+	shadow.Observe(target)
+	store := &memoryStore{cp, 3, false}
+	err := shadow.reconcile(context.Background(), store, func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error) {
+		return SnapshotReply{}, ErrUnavailable
+	})
+	if err != nil || store.version != 4 || !slices.Equal(store.cp.Keys["x"], cp.Keys["x"]) {
+		t.Fatal(store, err)
+	}
+}
+
+func TestMembershipTupleAndIdentityValidation(t *testing.T) {
+	for _, bad := range []*tube.PingReply{nil, {}, {Vers: &tube.RMVersionTuple{}}} {
+		if _, err := roster(bad); err == nil {
+			t.Fatal("accepted incomplete membership", bad)
+		}
+	}
+	f := newFixture(t, "a", "b")
+	b := f.nodes["b"]
+	b.granted.Until = f.now.Add(time.Second)
+	newGrant := f.v.View
+	newGrant.LeaseUpdateCounter++
+	newGrant.CzarLeaseUntilTm = f.now.Add(2 * time.Minute)
+	b.Renew(tube.OperatingLeaseRenewal{Vers: newGrant, Until: f.now.Add(time.Minute)})
+	f.now = f.now.Add(2 * time.Second)
+	requireResult(t, b, Request{ID: 3}, Result{})
+}
+
+func TestCoordinatorCrashCuts(t *testing.T) {
+	for cut := 0; cut <= 5; cut++ {
+		t.Run(string(rune('0'+cut)), func(t *testing.T) {
+			f := newFixture(t, "a", "b", "c")
+			a, b, c := f.nodes["a"], f.nodes["b"], f.nodes["c"]
+			q := Request{Key: "x", ID: 8, Kind: FetchAdd, Write: Bytes("\x01")}
+			a.Try(q)
+			inv := a.Tick()
+			var bv, cv []Message
+			if cut >= 1 {
+				bv = b.Deliver(packetTo(t, inv, "b", Invalidate))
+			}
+			if cut >= 2 {
+				cv = c.Deliver(packetTo(t, inv, "c", Invalidate))
+			}
+			if cut >= 3 {
+				b.Deliver(packetTo(t, cv, "b", Acknowledge))
+				requireResult(t, b, q, Result{})
+			}
+			if cut >= 4 {
+				a.Deliver(packetTo(t, bv, "a", Acknowledge))
+				val := a.Deliver(packetTo(t, cv, "a", Acknowledge))
+				if cut >= 5 {
+					c.Deliver(packetTo(t, val, "c", Validate))
+				}
+			}
+			next := Roster{f.v.View, map[string]string{"b": "b", "c": "c"}}
+			next.View.WithinCzarVersion++
+			b.Observe(next)
+			c.Observe(next)
+			f.now = next.View.CzarLeaseUntilTm
+			store := &memoryStore{cp: Checkpoint{Roster: f.v}, version: 1}
+			fetch := func(_ context.Context, id, name string, v tube.RMVersionTuple) (SnapshotReply, error) {
+				if id == "a" {
+					return SnapshotReply{}, ErrUnavailable
+				}
+				return f.nodes[id].snapshot(v), nil
+			}
+			for _, r := range []*Replica{b, c} {
+				if err := r.reconcile(context.Background(), store, fetch); err != nil {
+					t.Fatal(err)
+				}
+				v := next.View
+				v.CzarLeaseUntilTm = f.now.Add(time.Minute)
+				r.Renew(tube.OperatingLeaseRenewal{Vers: v, Until: v.CzarLeaseUntilTm})
+			}
+			// Simulate a lost client response, then try the same ID at C.
+			// Packets emitted by A before the crash remain deliverable.
+			b.Deliver(packetTo(t, inv, "b", Invalidate))
+			c.Try(q)
+			queue := c.Tick()
+			for len(queue) > 0 {
+				m := queue[0]
+				queue = queue[1:]
+				queue = append(queue, f.nodes[m.To].Deliver(m)...)
+			}
+			requireResult(t, c, q, Result{})
+			requireResult(t, b, Request{Key: "x", ID: 9}, Result{Before: Bytes("\x01")})
+		})
+	}
+}

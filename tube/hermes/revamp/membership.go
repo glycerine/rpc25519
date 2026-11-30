@@ -1,0 +1,231 @@
+package revamp
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/gob"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/glycerine/rpc25519/tube"
+)
+
+func roster(reply *tube.PingReply) (Roster, error) {
+	if reply == nil || reply.Vers == nil || reply.Members == nil || reply.Vers.CzarLeaseUntilTm.IsZero() {
+		return Roster{}, errors.New("incomplete Tube membership snapshot")
+	}
+	v := Roster{*reply.Vers, map[string]string{}}
+	names := map[string]bool{}
+	add := func(d *tube.PeerDetailPlus) error {
+		if d == nil || d.Det == nil || d.Det.Name == "" || d.Det.PeerID == "" ||
+			names[d.Det.Name] || v.Members[d.Det.PeerID] != "" {
+			return errors.New("invalid Tube member identity")
+		}
+		names[d.Det.Name] = true
+		v.Members[d.Det.PeerID] = d.Det.Name
+		return nil
+	}
+	if err := add(reply.Members.CzarDet); err != nil {
+		return Roster{}, err
+	}
+	if peers := reply.Members.PeerNames; peers != nil {
+		for _, d := range peers.All() {
+			if err := add(d); err != nil {
+				return Roster{}, err
+			}
+		}
+	}
+	return v, nil
+}
+
+// ManifestStore publishes the complete checkpoint atomically. Version zero
+// means the tablespace has never been activated. Reads must be linearizable.
+type ManifestStore interface {
+	Load(context.Context) (Checkpoint, int64, error)
+	Publish(context.Context, int64, Checkpoint) error
+}
+
+type tubeStore struct {
+	client       *tube.TubeNode
+	cfg          *tube.TubeConfig
+	table, stage tube.Key
+}
+
+func newTubeStore(m *tube.RMember) *tubeStore {
+	table := fmt.Sprintf("hermes-view-%x", sha256.Sum256([]byte(m.TableSpace)))
+	return &tubeStore{m.TubeClient(), m.Cfg, tube.Key(table), tube.Key(table + "-" + m.TubeClient().PeerID)}
+}
+
+func (s *tubeStore) Load(ctx context.Context) (Checkpoint, int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	t, err := s.client.Read(ctx, s.table, "view", 0, nil)
+	if err != nil {
+		if errors.Is(err, tube.ErrKeyNotFound) || err.Error() == tube.ErrKeyNotFound.Error() {
+			return Checkpoint{}, 0, nil
+		}
+		// A follower's Tube client normally talks to the czar directly.
+		// Refresh its route when a control-record read loses the Raft leader.
+		_, _, _, _, _, _ = s.client.HelperFindLeader(ctx, s.cfg, "", false, tube.KEEP_CKT_ONLY_IF_LEADER)
+		return Checkpoint{}, 0, err
+	}
+	var cp Checkpoint
+	if err := gob.NewDecoder(bytes.NewReader(t.Val)).Decode(&cp); err != nil {
+		return cp, 0, err
+	}
+	if t.VersionRead <= 0 {
+		return cp, 0, errors.New("missing Tube manifest version")
+	}
+	return cp, t.VersionRead, nil
+}
+
+func (s *tubeStore) Publish(ctx context.Context, version int64, cp Checkpoint) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(cp); err != nil {
+		return err
+	}
+	if version == 0 {
+		// RenameTable checks destination absence inside the Tube transaction.
+		// A delayed or duplicate genesis can never overwrite an active table.
+		if _, err := s.client.Write(ctx, s.stage, "view", b.Bytes(), 0, nil, "", 0, false); err != nil {
+			return err
+		}
+		_, err := s.client.RenameTable(ctx, s.stage, s.table, 0, nil)
+		if err != nil {
+			// A concurrent creator may have won. Clean this incarnation's
+			// private stage only once the destination is known to exist.
+			if _, v, e := s.Load(ctx); e == nil && v > 0 {
+				_, _ = s.client.DeleteTable(ctx, s.stage, 0, nil)
+			}
+		}
+		return err
+	}
+	t, err := s.client.CAS(ctx, s.table, "view", nil, b.Bytes(), 0, nil, "", 0, false, version, 0)
+	if err == nil && !t.CASwapped {
+		return errors.New("another worker activated the view")
+	}
+	return err
+}
+
+// SnapshotReply distinguishes an uninstalled shadow from a donor whose
+// installed checkpoint happens to contain zero keys.
+type SnapshotReply struct {
+	Available, Uninstalled bool
+	Keys                   map[string][]Request
+}
+
+func (r *Replica) snapshot(source tube.RMVersionTuple) SnapshotReply {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.observed == nil || !r.observed.View.VersionGT(&source) {
+		return SnapshotReply{}
+	}
+	if r.data == nil || r.data.View.VersionLT(&source) {
+		return SnapshotReply{Available: true, Uninstalled: true}
+	}
+	if !r.data.View.VersionEqual(&source) {
+		return SnapshotReply{}
+	}
+	keys := make(map[string][]Request, len(r.cells))
+	for k, c := range r.cells {
+		keys[k] = slices.Clone(c.log)
+	}
+	return SnapshotReply{Available: true, Keys: keys}
+}
+
+type snapshotFunc func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error)
+
+// reconcile may block on storage and the network. The data-plane lock is
+// held only to capture the target or install a completed immutable manifest.
+func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snapshotFunc) error {
+	r.mu.Lock()
+	if r.observed == nil || r.observed.Members[r.id] == "" ||
+		r.data != nil && r.observed.View.VersionEqual(&r.data.View) {
+		r.mu.Unlock()
+		return nil
+	}
+	target := *r.observed
+	r.mu.Unlock()
+	source, ver, err := store.Load(ctx)
+	if err != nil {
+		return err
+	}
+	if ver > 0 {
+		switch target.View.VersionCompare(&source.Roster.View) {
+		case -1:
+			return nil
+		case 0:
+			if !sameMembers(target, source.Roster) {
+				return errors.New("Tube roster differs from activated roster")
+			}
+			r.install(source)
+			return nil
+		}
+	}
+	next := Checkpoint{Roster: target}
+	if ver != 0 {
+		if r.now().Before(target.View.CzarLeaseUntilTm.Add(r.drift)) {
+			return nil
+		}
+		found := false
+		for _, id := range memberIDs(source.Roster) {
+			var snap SnapshotReply
+			if id == r.id {
+				snap = r.snapshot(source.Roster.View)
+			} else {
+				trial, cancel := context.WithTimeout(ctx, 2*time.Second)
+				snap, err = fetch(trial, id, source.Roster.Members[id], source.Roster.View)
+				cancel()
+				if err != nil {
+					continue
+				}
+			}
+			if !snap.Available {
+				continue
+			}
+			next.Keys = snap.Keys
+			if snap.Uninstalled {
+				next.Keys = source.Keys
+			}
+			found = true
+			break
+		}
+		if !found {
+			return errors.New("waiting for a sealed donor from the last activated view")
+		}
+	}
+	if err := store.Publish(ctx, ver, next); err != nil {
+		return err
+	}
+	r.install(next)
+	return nil
+}
+
+func memberIDs(v Roster) []string {
+	ids := make([]string, 0, len(v.Members))
+	for id := range v.Members {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (r *Replica) target() Roster {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.observed == nil {
+		return Roster{}
+	}
+	return *r.observed // immutable once published
+}
+
+func (r *Replica) expire() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.granted.Until = time.Time{}
+}

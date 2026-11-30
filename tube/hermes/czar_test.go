@@ -212,3 +212,38 @@ func Test809_lease_epoch_monotone_after_leader_change(t *testing.T) {
 		}
 	})
 }
+
+// The membership and renewal channels may be observed in either order.
+func Test810_operating_grant_identifies_its_view(t *testing.T) {
+	onlyBubbled(t, func(t *testing.T) {
+		c, _, _, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 810)
+		defer c.Close()
+		first := testStartOneMember(t, 0, c.Cfg)
+		second := testStartOneMember(t, 1, c.Cfg)
+		for _, mem := range []*tube.RMember{first, second} {
+			defer func() {
+				mem.Czar.Halt.RequestStop()
+				<-mem.Czar.Halt.Done.Chan
+			}()
+		}
+		for _, mem := range []*tube.RMember{first, second} {
+			var view *tube.RMVersionTuple
+			var grant tube.OperatingLeaseRenewal
+			timeout := time.After(time.Minute)
+			for view == nil || grant.Until.IsZero() || !view.VersionEqual(&grant.Vers) {
+				select {
+				case snapshot := <-mem.UpcallMembershipChangeCh:
+					if snapshot.Members.PeerNames.Len() > 0 {
+						view = snapshot.Vers
+					}
+				case grant = <-mem.OperatingLeaseRenewCh:
+					if grant.Until.After(grant.Vers.CzarLeaseUntilTm) {
+						t.Fatalf("%s grant outlives its issuer", mem.Name)
+					}
+				case <-timeout:
+					t.Fatalf("%s saw no matching grant and roster: view=%v grant=%v", mem.Name, view, grant)
+				}
+			}
+		}
+	})
+}

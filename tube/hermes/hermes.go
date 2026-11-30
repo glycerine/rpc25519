@@ -2350,7 +2350,7 @@ type HermesNode struct {
 	UpcallMembershipChangeCh chan *tube.PingReply
 
 	// same allocation strategy as Upcall
-	OperatingLeaseRenewCh chan time.Time // from PeerDetailPlus.RMemberLeaseUntilTm
+	OperatingLeaseRenewCh chan tube.OperatingLeaseRenewal // from PeerDetailPlus.RMemberLeaseUntilTm
 
 	nextWake       time.Time
 	nextWakeCh     <-chan time.Time
@@ -2884,8 +2884,8 @@ func (s *HermesNode) Start(
 		//zz("%v: top of select", s.name) // client only seen once, since peer_test acts as cli
 		select {
 
-		case until := <-s.OperatingLeaseRenewCh:
-			s.setOperLease(until)
+		case renewal := <-s.OperatingLeaseRenewCh:
+			s.setOperLease(renewal.Until)
 
 			//vv("%v hermes see operating lease renewed until %v (in %v)", s.name, operLeaseUntilTm, time.Until(operLeaseUntilTm))
 
