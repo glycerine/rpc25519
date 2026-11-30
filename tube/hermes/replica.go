@@ -1,6 +1,7 @@
+package revamp
+
 // Package revamp implements a single-key, all-member Hermes RMW protocol.
 // Calls with the same key and ID must describe the same immutable request.
-package revamp
 
 import (
 	"errors"
