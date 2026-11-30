@@ -170,9 +170,13 @@ func (r *Replica) load(c *cell, log []LogEntry) {
 	c.value = nil
 	c.receipts = make(map[uint64]Result, len(log))
 	for _, entry := range c.log {
-		r.clock = max(r.clock, entry.Hlc)
-		c.value, c.receipts[entry.Request.ID] = entry.apply(c.value, entry.swappedOnReplay(c.value))
+		r.replay(c, entry)
 	}
+}
+
+func (r *Replica) replay(c *cell, entry LogEntry) {
+	r.clock = max(r.clock, entry.Hlc)
+	c.value, c.receipts[entry.Request.ID] = entry.apply(c.value, entry.swappedOnReplay(c.value))
 }
 
 // drain runs whenever a value becomes readable, before admitting another
@@ -254,13 +258,16 @@ func (r *Replica) open() bool {
 
 // install takes only an activation selected by the Tube manifest store.
 // Repeated reads of the same manifest must never roll a live replica back.
-func (r *Replica) install(cp Checkpoint) bool {
+func (r *Replica) install(cp Checkpoint) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	v := cp.Roster
-	if r.stopped || r.storeErr != nil || r.observed == nil || !v.View.VersionEqual(&r.observed.View) || !sameMembers(v, *r.observed) ||
+	if r.storeErr != nil {
+		return r.storeErr
+	}
+	if r.stopped || r.observed == nil || !v.View.VersionEqual(&r.observed.View) || !sameMembers(v, *r.observed) ||
 		v.Members[r.id] == "" || r.data != nil && !v.View.VersionGT(&r.data.View) {
-		return false
+		return ErrUnavailable
 	}
 	cells := make(map[string]*cell, len(cp.Keys))
 	for key, log := range cp.Keys {
@@ -272,13 +279,13 @@ func (r *Replica) install(cp Checkpoint) bool {
 	if r.disk != nil {
 		if err := r.disk.install(r.id, v, r.cells, cells); err != nil {
 			r.failStore(err)
-			return false
+			return r.storeErr
 		}
 	}
 	r.cells = cells
 	r.data = &v
 	r.notify()
-	return true
+	return nil
 }
 
 func sameMembers(a, b Roster) bool {

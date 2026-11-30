@@ -87,6 +87,16 @@ The origin assigns a fresh HLC to each successful update, advancing past the rep
 
 Earlier Tube checkpoints with string values load with zero HLC and type. Live peers in one Hermes data view must use the same wire format and CAS semantics.
 
+### Persistent storage
+
+Each Hermes replica opens its own YogaDB directory. To choose it explicitly, set `HERMES_DATA_DIR` to the full database directory, for example `/srv/hermes/member-a`. Keep that path across restarts and give each concurrently running replica its own directory. Hermes takes an exclusive lock and checks for overlap with the local Tube Raft database before opening any files there.
+
+By default, Hermes creates `hermes-<tablespace SHA-256>.yogadb` under the configured `TubeConfig.DataDir`. Tube opens its own `tube.yogadb` alongside it. When `DataDir` is empty, Hermes uses the Tube server data root and cluster ID as its parent, so the command's randomly generated member name can change across restarts. The default in that case accommodates one local replica per cluster and tablespace. Tube's `NoDisk` test configuration gives each Hermes replica a private in-memory YogaDB.
+
+YogaDB stores the current bytes with their native `Vtyp`. The same write transaction stores each accepted command and its origin-assigned Tube HLC. The origin commits before sending INV, and a follower commits before sending its direct O3 ACK. Deleting a key removes its value and retains its command history so retries return their original receipts. Replicas still keep the active histories and receipts in memory.
+
+On restart, the fresh RMember can use its predecessor's exclusively owned database as a sealed donor after the lease barrier. Tube selects the next checkpoint and roster before the replica serves reads or writes. During a rollout from RAM-only replicas, keep an old-view donor available until a disk-backed replica has installed the view. Recovery relies on the original up-to-date replica directories and Tube's activation record.
+
 From `tube/hermes`, run long fault campaigns with the ordinary Go test harness. This example gives each of five clients 1,000 operations in each scenario.
 
 ```sh

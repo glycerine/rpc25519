@@ -61,7 +61,7 @@ func TestYogaDBCrashRestart(t *testing.T) {
 	if dir := os.Getenv(child); dir != "" {
 		r := diskReplica(t, filepath.Join(dir, "db"), "old", &f.now)
 		r.Observe(f.v)
-		if !r.install(Checkpoint{Roster: f.v}) {
+		if err := r.install(Checkpoint{Roster: f.v}); err != nil {
 			t.Fatal("genesis", r.storeErr)
 		}
 		r.Renew(tube.OperatingLeaseRenewal{Vers: f.v.View, Until: f.v.View.CzarLeaseUntilTm})
@@ -80,7 +80,7 @@ func TestYogaDBCrashRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Observe(source)
-		if !r.install(Checkpoint{source, r.snapshot(f.v.View).Keys}) {
+		if err := r.install(Checkpoint{source, r.snapshot(f.v.View).Keys}); err != nil {
 			t.Fatal("second view", r.storeErr)
 		}
 		r.Renew(tube.OperatingLeaseRenewal{Vers: source.View, Until: source.View.CzarLeaseUntilTm})
@@ -246,5 +246,40 @@ func TestYogaDBUninstalledWitness(t *testing.T) {
 	foreign.Members = map[string]string{"remote": "member"}
 	if snap := fresh.diskWitness(foreign); snap.Available {
 		t.Fatal("unrelated disk vouched for the source")
+	}
+}
+
+func TestYogaDBReplaceHistory(t *testing.T) {
+	dir := t.TempDir()
+	f := newFixture(t, "local", "remote")
+	r := diskReplica(t, dir, "local", &f.now)
+	r.Observe(f.v)
+	if err := r.install(Checkpoint{Roster: f.v}); err != nil {
+		t.Fatal(err)
+	}
+	r.Renew(tube.OperatingLeaseRenewal{Vers: f.v.View, Until: f.v.View.CzarLeaseUntilTm})
+	entry := func(id uint64, data string) LogEntry {
+		return LogEntry{Request: Request{Key: "k", ID: id, Kind: Put, Write: Bytes(data)}, Hlc: tube.HLC(id)}
+	}
+	deliver := func(round uint64, entries ...LogEntry) {
+		t.Helper()
+		inv := Message{From: "remote", To: "local", View: f.v.View, Tag: Tag{Round: round, Origin: "remote"}, Key: "k", Kind: Invalidate, Log: entries}
+		packetTo(t, r.Deliver(inv), "remote", Acknowledge)
+	}
+	first := entry(1, "first")
+	deliver(1, first, entry(2, "discarded"), entry(3, "discarded tail"))
+	deliver(2, first, entry(4, "winner"))
+	r.stop()
+
+	fresh := diskReplica(t, dir, "fresh", &f.now)
+	c := fresh.cells["k"]
+	if c == nil || len(c.log) != 2 || c.log[1].Request.ID != 4 || !c.value.Equal(&Value{Key: "k", Value: []byte("winner"), Hlc: 4}) {
+		t.Fatal("reopen restored a superseded history", c)
+	}
+	next := Roster{View: f.v.View, Members: map[string]string{"fresh": "replacement"}}
+	next.View.WithinCzarVersion++
+	fresh.Observe(next)
+	if err := fresh.reconcile(t.Context(), &memoryStore{}, nil); err == nil || fresh.storeErr == nil {
+		t.Fatal("empty Tube store overwrote an installed disk")
 	}
 }

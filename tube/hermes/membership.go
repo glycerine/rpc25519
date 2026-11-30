@@ -231,24 +231,33 @@ func (r *Replica) diskWitness(source Roster) SnapshotReply {
 
 type snapshotFunc func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error)
 
-// reconcile may block on storage and the network. The data-plane lock is
-// held only to capture the target or install a completed immutable manifest.
+// Tube requests and network fetches run outside the data-plane lock.
 func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snapshotFunc) error {
 	r.mu.Lock()
 	if r.stopped || r.storeErr != nil || r.observed == nil || r.observed.Members[r.id] == "" ||
 		r.data != nil && r.observed.View.VersionEqual(&r.data.View) {
+		err := r.storeErr
 		r.mu.Unlock()
-		return nil
+		return err
 	}
 	target := *r.observed
-	hasInstalledDisk := r.disk != nil && r.disk.view.Owner != ""
+	var saved diskView
+	if r.disk != nil {
+		saved = r.disk.view
+	}
 	r.mu.Unlock()
 	source, ver, err := store.Load(ctx)
 	if err != nil {
 		return err
 	}
-	if ver == 0 && hasInstalledDisk {
-		return errors.New("Tube activation record missing for an existing Hermes database")
+	if saved.Owner != "" && (ver == 0 || saved.Roster.View.VersionGT(&source.Roster.View) ||
+		saved.Roster.View.VersionEqual(&source.Roster.View) && !sameMembers(saved.Roster, source.Roster)) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.storeErr == nil {
+			r.failStore(errors.New("Tube activation record conflicts with the installed Hermes database"))
+		}
+		return r.storeErr
 	}
 	if ver > 0 {
 		switch target.View.VersionCompare(&source.Roster.View) {
@@ -258,8 +267,7 @@ func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snap
 			if !sameMembers(target, source.Roster) {
 				return errors.New("Tube roster differs from activated roster")
 			}
-			r.install(source)
-			return nil
+			return r.install(source)
 		}
 	}
 	next := Checkpoint{Roster: target}
@@ -299,8 +307,7 @@ func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snap
 	if err := store.Publish(ctx, ver, next); err != nil {
 		return err
 	}
-	r.install(next)
-	return nil
+	return r.install(next)
 }
 
 func memberIDs(v Roster) []string {

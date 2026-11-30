@@ -147,9 +147,11 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 		return err
 	}
 	if found {
-		if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&d.view); err != nil {
+		var saved diskView
+		if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&saved); err != nil {
 			return err
 		}
+		d.view = saved
 		if d.view.Cluster != cluster || d.view.Tablespace != tablespace ||
 			d.view.Owner != "" && d.view.Roster.Members[d.view.Owner] == "" {
 			return errors.New("Hermes database has a different cluster, tablespace or invalid owner")
@@ -188,11 +190,22 @@ func (r *Replica) restore(d *replicaStore) error {
 				return false
 			}
 			c.log = append(c.log, entry)
-			r.clock = max(r.clock, entry.Hlc)
-			c.value, c.receipts[entry.Request.ID] = entry.apply(c.value, entry.swappedOnReplay(c.value))
+			r.replay(c, entry)
 			return true
 		})
-		return decodeErr
+		if decodeErr != nil {
+			return decodeErr
+		}
+		for key, c := range r.cells {
+			buf, found, typ, _, err := tx.Get("v" + diskKey(key))
+			if err != nil {
+				return err
+			}
+			if found != (c.value != nil) || found && (c.value.Vtyp != typ || !bytes.Equal(c.value.Value, buf)) {
+				return fmt.Errorf("Hermes value and history disagree for key %q", key)
+			}
+		}
+		return nil
 	})
 }
 

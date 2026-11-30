@@ -33,7 +33,7 @@ func newFixture(t testing.TB, ids ...string) *fixture {
 		}
 		r.Observe(f.v)
 		r.Renew(tube.OperatingLeaseRenewal{Vers: f.v.View, Until: f.v.View.CzarLeaseUntilTm})
-		if !r.install(Checkpoint{Roster: f.v}) {
+		if err := r.install(Checkpoint{Roster: f.v}); err != nil {
 			t.Fatal("genesis")
 		}
 		f.nodes[id] = r
@@ -166,13 +166,13 @@ func TestSingleMemberReceiptsAndLeaseBinding(t *testing.T) {
 	if !snap.Available || len(snap.Keys[""]) != 2 {
 		t.Fatal(snap)
 	}
-	if !r.install(Checkpoint{next, snap.Keys}) {
+	if err := r.install(Checkpoint{next, snap.Keys}); err != nil {
 		t.Fatal("install")
 	}
 	r.Observe(f.v)
 	r.Renew(tube.OperatingLeaseRenewal{Vers: f.v.View, Until: f.now.Add(time.Hour)})
 	requireResult(t, r, q, Result{Swapped: true})
-	if r.install(Checkpoint{Roster: next}) {
+	if err := r.install(Checkpoint{Roster: next}); err == nil {
 		t.Fatal("duplicate installation erased data")
 	}
 }
@@ -218,7 +218,7 @@ func TestInputBoundaries(t *testing.T) {
 	if ms := r.Tick(); len(ms) != 0 || r.cells[""].tag.Round != math.MaxUint64 {
 		t.Fatal("tag wrapped")
 	}
-	if r.install(Checkpoint{Roster: Roster{View: f.v.View, Members: map[string]string{"other": "a"}}}) {
+	if err := r.install(Checkpoint{Roster: Roster{View: f.v.View, Members: map[string]string{"other": "a"}}}); err == nil {
 		t.Fatal("roster mismatch")
 	}
 }

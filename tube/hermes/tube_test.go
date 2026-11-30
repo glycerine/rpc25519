@@ -4,6 +4,7 @@ package hermes
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -14,7 +15,11 @@ import (
 
 func startMember(t *testing.T, clus *tube.TubeCluster, name string) (*Service, func()) {
 	t.Helper()
-	cfg := *clus.Cfg
+	return startMemberWithConfig(t, *clus.Cfg, name)
+}
+
+func startMemberWithConfig(t *testing.T, cfg tube.TubeConfig, name string) (*Service, func()) {
+	t.Helper()
 	cfg.MyName = name
 	cfg.PeerServiceName = tube.TUBE_CLIENT
 	cfg.ClockDriftBound = 500 * time.Millisecond
@@ -35,6 +40,53 @@ func startMember(t *testing.T, clus *tube.TubeCluster, name string) (*Service, f
 		<-m.Czar.Halt.Done.Chan
 	})
 	return s, stop
+}
+
+func TestYogaDBServiceRestart(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HERMES_DATA_DIR", "")
+	synctest.Test(t, func(t *testing.T) {
+		clus, _, _, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
+		defer clus.Close()
+		cfg := *clus.Cfg
+		cfg.NoDisk = false
+		cfg.DataDir = filepath.Join(base, "first-member")
+		old, stop := startMemberWithConfig(t, cfg, "old")
+		defer stop()
+		waitInstalled(t, old, 1)
+		path := old.replica.disk.db.Path
+		raftPath, err := resolvedPath(old.member.TubeClient().GetKVStorePath())
+		if err != nil || path == raftPath || filepath.Dir(path) != filepath.Dir(raftPath) {
+			t.Fatalf("expected separate sibling databases, Hermes %q, Tube %q: %v", path, raftPath, err)
+		}
+		request := Request{Kind: FetchAdd, Key: "counter", ID: 1, Write: &Value{Vtyp: 42, Value: []byte{9}}}
+		do := func(s *Service, q Request) Result {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			got, err := s.Do(ctx, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		do(old, request)
+		read := Request{Kind: Read, ID: 2, Key: "counter"}
+		before := do(old, read).Before
+		stop() // every previous Hermes member is now gone
+		t.Setenv("HERMES_DATA_DIR", path)
+		cfg.DataDir = filepath.Join(base, "second-member")
+		fresh, stopFresh := startMemberWithConfig(t, cfg, "fresh")
+		defer stopFresh()
+		waitInstalled(t, fresh, 1)
+		if got := do(fresh, request); got.Before != nil {
+			t.Fatal("replayed an acknowledged increment")
+		}
+		after := do(fresh, read).Before
+		if after == nil || !after.Equal(before) || after.Vtyp != 42 || string(after.Value) != "\x09" || after.Hlc == 0 {
+			t.Fatalf("recovered counter %+v, originally %+v", after, before)
+		}
+	})
 }
 
 func waitInstalled(t *testing.T, s *Service, n int) {
