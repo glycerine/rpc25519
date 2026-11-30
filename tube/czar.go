@@ -1396,14 +1396,6 @@ fullRestart:
 						continue fullRestart
 					}
 
-					czar.cState.Store(int32(NotCzar))
-
-					if membr.TestingAmCzarCh != nil {
-
-						membr.TestingAmCzarCh <- false
-						//vv("%v: reported not czar", name)
-					}
-
 					czarLeaseUntilTm = czarTkt.LeaseUntilTm
 					expireCheckCh = nil
 
@@ -1429,6 +1421,13 @@ fullRestart:
 						// non-monotone error on tube servers restart hmm...
 						vv("%v: see err = '%v', doing full restart", name, err) // seen!?!
 						continue fullRestart
+					}
+
+					// Enter follower mode only after accepting the winner's
+					// roster. An expired lease sends us back to discovery.
+					czar.cState.Store(int32(NotCzar))
+					if membr.TestingAmCzarCh != nil {
+						membr.TestingAmCzarCh <- false
 					}
 
 					//vv("%v: just went from unknown to nonCzar, created new vers='%v' (left='%v'); errCzarAttempt was '%v' ; from czarTkt.Val, we got back nonCzarMembers = '%v'", name, vers2, time.Until(vers2.CzarLeaseUntilTm), errCzarAttempt, nonCzarMembers)

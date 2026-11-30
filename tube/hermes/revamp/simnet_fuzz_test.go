@@ -194,6 +194,13 @@ func runSimnetSeed(t *testing.T, seed int64, steps int) {
 				res := <-out
 				if res.err != nil {
 					cancel()
+					for _, peer := range peers {
+						r := peer.replica
+						r.mu.Lock()
+						c := r.cell(res.op.Input.(Request).Key)
+						t.Logf("peer=%s open=%t observed=%+v installed=%+v grant=%+v tag=%v valid=%t votes=%v pending=%d", peer.member.Name, r.open(), r.observed, r.data, r.granted, c.tag, c.valid, c.acks, len(c.pending))
+						r.mu.Unlock()
+					}
 					t.Fatalf("seed %d failed to drain client %d request %+v after %d attempts: %v", seed, res.op.ClientId, res.op.Input, res.attempts, res.err)
 				}
 				history = append(history, res.op)
