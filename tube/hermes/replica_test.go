@@ -1,10 +1,12 @@
-package revamp
+package hermes
 
 import (
+	"bytes"
 	"context"
+	"encoding/gob"
 	"errors"
 	"math"
-	"slices"
+	"reflect"
 	"testing"
 	"time"
 
@@ -50,10 +52,20 @@ func packetTo(t testing.TB, ms []Message, id string, k MessageKind) Message {
 	return Message{}
 }
 
+// Existing protocol scenarios specify expected bytes before the origin's HLC is known.
+func resultMatches(key string, got, want Result) bool {
+	if got.Swapped != want.Swapped || got.Before == nil || want.Before == nil {
+		return got.Swapped == want.Swapped && got.Before == want.Before
+	}
+	v, w := got.Before, want.Before
+	return v.Key == key && v.Hlc > 0 && (w.Hlc == 0 || v.Hlc == w.Hlc) &&
+		v.Vtyp == w.Vtyp && bytes.Equal(v.Value, w.Value)
+}
+
 func requireResult(t testing.TB, r *Replica, q Request, want Result) {
 	t.Helper()
 	got, done, err := r.Try(q)
-	if err != nil || !done || got != want {
+	if err != nil || !done || !resultMatches(q.Key, got, want) {
 		t.Fatalf("%s request %+v = %+v, %t, %v; want %+v", r.id, q, got, done, err, want)
 	}
 }
@@ -115,9 +127,12 @@ func TestEarlyVotesDoNotValidateMissingPayload(t *testing.T) {
 	}
 	c.Deliver(packetTo(t, f.nodes["d"].Deliver(packetTo(t, msgs, "d", Invalidate)), "c", Acknowledge))
 	requireResult(t, c, q, Result{})
-	m.Log[0].Write = Bytes("tampered duplicate")
+	m.Log[0].Request.Write.Value[0] = 'X'
 	c.Deliver(m)
 	requireResult(t, c, Request{Key: "k", ID: 5}, Result{Before: Bytes("new")})
+	if !bytes.Equal(a.cell("k").value.Value, []byte("new")) {
+		t.Fatal("outbound INV aliased the origin's record")
+	}
 }
 
 func TestSingleMemberReceiptsAndLeaseBinding(t *testing.T) {
@@ -190,8 +205,8 @@ func TestInputBoundaries(t *testing.T) {
 	if _, _, err := r.Try(Request{Kind: 99}); err == nil {
 		t.Fatal("unknown operation")
 	}
-	if _, _, err := r.Try(Request{Write: Value{Data: "invalid"}}); err == nil {
-		t.Fatal("invalid absent value")
+	if _, _, err := r.Try(Request{Key: "target", Write: &Value{Key: "other"}}); err == nil {
+		t.Fatal("mismatched record key")
 	}
 	q := Request{ID: 10, Kind: Put, Write: Bytes("x")}
 	r.Try(q)
@@ -205,6 +220,106 @@ func TestInputBoundaries(t *testing.T) {
 	}
 	if r.install(Checkpoint{Roster: Roster{View: f.v.View, Members: map[string]string{"other": "a"}}}) {
 		t.Fatal("roster mismatch")
+	}
+}
+
+func TestRecordVersionAndOwnership(t *testing.T) {
+	r := newFixture(t, "a").nodes["a"]
+	perform := func(q Request) Result {
+		t.Helper()
+		got, done, err := r.Try(q)
+		if err == nil && !done {
+			r.Tick()
+			got, done, err = r.Try(q)
+		}
+		if err != nil || !done {
+			t.Fatalf("request %d incomplete: %v", q.ID, err)
+		}
+		return got
+	}
+	read := func(id uint64) *Value { return perform(Request{Key: "k", ID: id}).Before }
+	future := tube.HLC(time.Now().Add(time.Hour).UnixNano())
+	put := Request{Key: "k", ID: 1, Kind: Put, Write: &Value{Key: "k", Value: []byte{0, 0xff}, Hlc: future, Vtyp: 42}}
+	original := put.clone()
+	if _, done, err := r.Try(put); err != nil || done {
+		t.Fatalf("initial admission: %t %v", done, err)
+	}
+	put.Write.Value[0], put.Write.Vtyp = 7, 8
+	r.Tick()
+	first := read(2)
+	if first == nil || first.Hlc <= future || first.Key != "k" || first.Vtyp != 42 || !bytes.Equal(first.Value, []byte{0, 0xff}) {
+		t.Fatalf("stored record %+v", first)
+	}
+	baseline := first.clone()
+	first.Value[0], first.Vtyp = 99, 100
+	if !baseline.Equal(read(2)) || !baseline.Equal(read(3)) {
+		t.Fatal("reading a record exposed mutable replica data")
+	}
+
+	replace := Request{Key: "k", ID: 4, Kind: CAS, Expect: baseline, Write: original.Write}
+	out := perform(replace)
+	second := read(5)
+	if !out.Swapped || !baseline.Equal(out.Before) || second.Hlc <= baseline.Hlc {
+		t.Fatal("a same-byte CAS did not install a newer version")
+	}
+	out.Before.Value[0]++
+	if retry := perform(replace); !retry.Swapped || !baseline.Equal(retry.Before) {
+		t.Fatal("retry lost its original receipt")
+	}
+	replace.ID = 6
+	if stale := perform(replace); stale.Swapped || !second.Equal(stale.Before) {
+		t.Fatal("stale version matched the same bytes")
+	}
+	replace.ID++
+	replace.Expect = second.clone()
+	replace.Expect.Vtyp++
+	if wrongType := perform(replace); wrongType.Swapped || !second.Equal(read(8)) {
+		t.Fatal("type mismatch changed the record")
+	}
+	add := Request{Key: "k", ID: 9, Kind: FetchAdd, Write: &Value{Value: []byte{1}, Vtyp: 8}}
+	if !second.Equal(perform(add).Before) {
+		t.Fatal("increment lost the prior record")
+	}
+	sum := read(10)
+	if sum.Hlc <= second.Hlc || sum.Vtyp != 42 || !bytes.Equal(sum.Value, []byte{1, 0}) {
+		t.Fatalf("increment produced %+v", sum)
+	}
+}
+
+func TestReadOriginalCheckpoint(t *testing.T) {
+	type oldValue struct {
+		Present bool
+		Data    string
+	}
+	type oldRequest struct {
+		Key           string
+		ID            uint64
+		Kind          Kind
+		Expect, Write oldValue
+	}
+	original := struct {
+		Roster Roster
+		Keys   map[string][]oldRequest
+	}{Keys: map[string][]oldRequest{"k": {
+		{Key: "k", ID: 1, Kind: Put, Write: oldValue{Present: true}},
+		{Key: "k", ID: 2, Kind: CAS, Expect: oldValue{Present: true}, Write: oldValue{true, "\x00\xff"}},
+	}}}
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(original); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := decodeCheckpoint(b.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newFixture(t, "a").nodes["a"]
+	r.load(r.cell("k"), cp.Keys["k"])
+	got, done, err := r.Try(Request{Key: "k", ID: 3})
+	if err != nil || !done || !got.Before.Equal(&Value{Key: "k", Value: []byte{0, 0xff}}) {
+		t.Fatalf("legacy record %+v, %v", got.Before, err)
+	}
+	if prior := r.cell("k").receipts[2]; !prior.Swapped || !prior.Before.Equal(&Value{Key: "k"}) {
+		t.Fatal("legacy CAS receipt lost its present empty value")
 	}
 }
 
@@ -251,7 +366,7 @@ func TestInterruptedHandoff(t *testing.T) {
 	if err := b.reconcile(ctx, store, fetch); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(store.cp.Keys["k"], []Request{q}) {
+	if log := store.cp.Keys["k"]; len(log) != 1 || !log[0].Request.equal(q) || log[0].Hlc == 0 {
 		t.Fatal(store.cp)
 	}
 }
@@ -268,7 +383,7 @@ func TestO3QueuedWriterStartsOnLastPeerACK(t *testing.T) {
 	}
 	votes := b.Deliver(packetTo(t, inv, "b", Invalidate))
 	next := packetTo(t, c.Deliver(packetTo(t, votes, "c", Acknowledge)), "a", Invalidate)
-	if next.Tag != (Tag{2, "c"}) || len(next.Log) != 2 || next.Log[1] != second {
+	if next.Tag != (Tag{2, "c"}) || len(next.Log) != 2 || !next.Log[1].Request.equal(second) {
 		t.Fatal(next)
 	}
 }
@@ -316,7 +431,7 @@ func TestShadowWitnessCannotLoseVisibleData(t *testing.T) {
 	shadow, _ := NewReplica("b", 0, func() time.Time { return f.now })
 	source := Roster{View: f.v.View, Members: map[string]string{"a": "a", "b": "b"}}
 	source.View.WithinCzarVersion++
-	cp := Checkpoint{source, map[string][]Request{"x": {{Key: "x", ID: 1, Kind: Put, Write: Bytes("survived")}}}}
+	cp := Checkpoint{source, map[string][]LogEntry{"x": {{Request: Request{Key: "x", ID: 1, Kind: Put, Write: Bytes("survived")}, Hlc: 12}}}}
 	target := Roster{View: source.View, Members: map[string]string{"b": "b"}}
 	target.View.WithinCzarVersion++
 	f.now = target.View.CzarLeaseUntilTm.Add(time.Second)
@@ -325,7 +440,7 @@ func TestShadowWitnessCannotLoseVisibleData(t *testing.T) {
 	err := shadow.reconcile(context.Background(), store, func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error) {
 		return SnapshotReply{}, ErrUnavailable
 	})
-	if err != nil || store.version != 4 || !slices.Equal(store.cp.Keys["x"], cp.Keys["x"]) {
+	if err != nil || store.version != 4 || !reflect.DeepEqual(store.cp.Keys["x"], cp.Keys["x"]) {
 		t.Fatal(store, err)
 	}
 }

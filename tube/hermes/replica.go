@@ -1,9 +1,9 @@
-package revamp
-
-// Package revamp implements a single-key, all-member Hermes RMW protocol.
+// Package hermes implements a single-key, all-member Hermes RMW protocol.
 // Calls with the same key and ID must describe the same immutable request.
+package hermes
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -17,31 +17,90 @@ import (
 	"github.com/glycerine/rpc25519/tube"
 )
 
-func Bytes(v string) Value { return Value{true, v} }
+func Bytes(v string) *Value { return &Value{Value: []byte(v)} }
+
+func (v *Value) clone() *Value {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	cp.Value = bytes.Clone(v.Value)
+	return &cp
+}
+
+// Equal compares the complete record, including its version and presence.
+func (v *Value) Equal(other *Value) bool {
+	if v == nil || other == nil {
+		return v == other
+	}
+	return v.Key == other.Key && v.Hlc == other.Hlc && v.Vtyp == other.Vtyp && bytes.Equal(v.Value, other.Value)
+}
+
+func (q Request) clone() Request {
+	q.Expect, q.Write = q.Expect.clone(), q.Write.clone()
+	return q
+}
+
+func (q Request) equal(other Request) bool {
+	return q.Key == other.Key && q.ID == other.ID && q.Kind == other.Kind &&
+		q.Expect.Equal(other.Expect) && q.Write.Equal(other.Write)
+}
 
 func (q Request) check() error {
-	if q.Kind > FetchAdd || !q.Expect.Present && q.Expect.Data != "" || !q.Write.Present && q.Write.Data != "" {
+	if q.Kind > FetchAdd {
 		return errors.New("invalid register command")
+	}
+	for _, v := range []*Value{q.Expect, q.Write} {
+		if v != nil && v.Key != "" && v.Key != q.Key {
+			return fmt.Errorf("record key %q differs from request key %q", v.Key, q.Key)
+		}
+		if v != nil && v.Hlc == math.MaxInt64 {
+			return errors.New("caller HLC has no successor")
+		}
 	}
 	return nil
 }
 
-func apply(q Request, before Value) (Value, Result) {
+func (r Result) clone() Result {
+	r.Before = r.Before.clone()
+	return r
+}
+
+// A zero expected HLC keeps a value-based CAS. Reading a record and using
+// it as Expect also checks its version, detecting intervening equal writes.
+func (q Request) matches(before *Value) bool {
+	if q.Expect == nil || before == nil {
+		return q.Expect == before
+	}
+	return (q.Expect.Hlc == 0 || q.Expect.Hlc == before.Hlc) &&
+		q.Expect.Vtyp == before.Vtyp && bytes.Equal(q.Expect.Value, before.Value)
+}
+
+func (entry LogEntry) apply(before *Value) (*Value, Result) {
+	q := entry.Request
 	out := Result{Before: before}
-	switch q.Kind {
-	case Put:
-		return q.Write, out
-	case FetchAdd:
-		sum := new(big.Int).SetBytes([]byte(before.Data))
-		sum.Add(sum, new(big.Int).SetBytes([]byte(q.Write.Data)))
-		return Bytes(string(sum.Bytes())), out
-	case CAS:
-		out.Swapped = before == q.Expect
-		if out.Swapped {
-			return q.Write, out
+	if q.Kind == CAS {
+		out.Swapped = q.matches(before)
+		if !out.Swapped {
+			return before, out
 		}
 	}
-	return before, out
+	if q.Write == nil && q.Kind != FetchAdd {
+		return nil, out
+	}
+	next := &Value{Key: q.Key, Hlc: entry.Hlc}
+	if q.Write != nil {
+		next.Value, next.Vtyp = q.Write.Value, q.Write.Vtyp
+	}
+	if q.Kind == FetchAdd {
+		sum := new(big.Int).SetBytes(next.Value)
+		if before != nil {
+			sum.Add(sum, new(big.Int).SetBytes(before.Value))
+			next.Vtyp = before.Vtyp
+		}
+		next.Value = sum.Bytes()
+	}
+	return next, out
 }
 
 func (t Tag) after(b Tag) bool {
@@ -56,14 +115,14 @@ type Roster struct {
 
 type Checkpoint struct {
 	Roster Roster
-	Keys   map[string][]Request
+	Keys   map[string][]LogEntry
 }
 
 type cell struct {
 	tag      Tag
 	valid    bool
-	log      []Request
-	value    Value
+	log      []LogEntry
+	value    *Value
 	receipts map[uint64]Result
 	acks     map[string]bool
 	early    map[Tag]map[string]bool
@@ -71,20 +130,25 @@ type cell struct {
 	answers  map[uint64]Result
 }
 
-func newCell(log []Request) *cell {
-	c := &cell{valid: true, pending: make(map[uint64]Request), answers: make(map[uint64]Result)}
-	c.load(log)
-	return c
+func newCell() *cell {
+	return &cell{valid: true, pending: make(map[uint64]Request), answers: make(map[uint64]Result), receipts: make(map[uint64]Result)}
 }
 
-func (c *cell) load(log []Request) {
-	c.log = slices.Clone(log)
-	c.value = Value{}
+func cloneLog(log []LogEntry) []LogEntry {
+	cp := slices.Clone(log)
+	for i := range cp {
+		cp[i].Request = cp[i].Request.clone()
+	}
+	return cp
+}
+
+func (r *Replica) load(c *cell, log []LogEntry) {
+	c.log = cloneLog(log)
+	c.value = nil
 	c.receipts = make(map[uint64]Result, len(log))
-	for _, q := range log {
-		var r Result
-		c.value, r = apply(q, c.value)
-		c.receipts[q.ID] = r
+	for _, entry := range c.log {
+		r.clock = max(r.clock, entry.Hlc)
+		c.value, c.receipts[entry.Request.ID] = entry.apply(c.value)
 	}
 }
 
@@ -107,6 +171,7 @@ var ErrUnavailable = errors.New("replica has no active leased data view")
 // Replica serializes membership, application calls, timers and deliveries.
 // Incarnation must be the local Tube peer ID and must change on restart.
 type Replica struct {
+	clock    tube.HLC // guarded by mu; includes versions learned during replay
 	mu       sync.Mutex
 	wake     chan struct{}
 	id       string
@@ -172,7 +237,9 @@ func (r *Replica) install(cp Checkpoint) bool {
 	}
 	cells := make(map[string]*cell, len(cp.Keys))
 	for key, log := range cp.Keys {
-		cells[key] = newCell(log)
+		c := newCell()
+		r.load(c, log)
+		cells[key] = c
 	}
 	r.cells = cells
 	v = copyRoster(v)
@@ -196,7 +263,7 @@ func sameMembers(a, b Roster) bool {
 func (r *Replica) cell(k string) *cell {
 	c := r.cells[k]
 	if c == nil {
-		c = newCell(nil)
+		c = newCell()
 		r.cells[k] = c
 	}
 	return c
@@ -214,32 +281,35 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 		return Result{}, false, ErrUnavailable
 	}
 	c := r.cell(q.Key)
-	if prior, ok := c.pending[q.ID]; ok && prior != q {
+	prior, pending := c.pending[q.ID]
+	if pending && !prior.equal(q) {
 		return Result{}, false, fmt.Errorf("request ID %d reused", q.ID)
 	}
 	if got, ok := c.answers[q.ID]; ok {
-		return got, true, nil
+		return got.clone(), true, nil
 	}
 	if q.Kind == Read {
 		if c.valid {
 			got := Result{Before: c.value}
 			c.answers[q.ID] = got
-			return got, true, nil
+			return got.clone(), true, nil
 		}
 	} else if c.valid {
 		if got, ok := c.receipts[q.ID]; ok {
 			c.answers[q.ID] = got
-			return got, true, nil
+			return got.clone(), true, nil
 		}
 	}
-	c.pending[q.ID] = q
+	if !pending {
+		c.pending[q.ID] = q.clone()
+	}
 	return Result{}, false, nil
 }
 
 func (r *Replica) packet(c *cell, key, to string, kind MessageKind) Message {
 	m := Message{View: r.data.View, Key: key, From: r.id, To: to, Kind: kind, Tag: c.tag}
 	if kind == Invalidate {
-		m.Log = slices.Clone(c.log)
+		m.Log = cloneLog(c.log)
 	}
 	return m
 }
@@ -283,8 +353,22 @@ func (r *Replica) drive(c *cell, key string) []Message {
 		if !found || c.tag.Round == math.MaxUint64 {
 			return nil
 		}
-		c.log = append(slices.Clip(c.log), chosen)
-		c.value, c.receipts[chosen.ID] = apply(chosen, c.value)
+		entry := LogEntry{Request: chosen}
+		if chosen.Kind != CAS || chosen.matches(c.value) {
+			if r.clock == math.MaxInt64 {
+				return nil
+			}
+			var observed tube.HLC
+			if chosen.Write != nil {
+				observed = chosen.Write.Hlc
+			}
+			if chosen.Expect != nil {
+				observed = max(observed, chosen.Expect.Hlc)
+			}
+			entry.Hlc = r.clock.ReceiveMessageWithHLC(observed)
+		}
+		c.log = append(slices.Clip(c.log), entry)
+		c.value, c.receipts[chosen.ID] = entry.apply(c.value)
 		c.tag = Tag{c.tag.Round + 1, r.id}
 		c.installVotes(c.tag, r.id)
 		c.valid = false
@@ -339,7 +423,7 @@ func (r *Replica) receive(c *cell, m Message) []Message {
 			if m.Tag.Round == 0 || r.data.Members[m.Tag.Origin] == "" || len(m.Log) == 0 {
 				return nil
 			}
-			c.load(m.Log)
+			r.load(c, m.Log)
 			c.tag = m.Tag
 			c.valid = false
 			c.installVotes(c.tag, r.id)

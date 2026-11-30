@@ -1,4 +1,4 @@
-package revamp
+package hermes
 
 import "github.com/glycerine/rpc25519/tube"
 
@@ -14,23 +14,32 @@ const (
 	FetchAdd
 )
 
-// Value distinguishes absence from a present, possibly empty byte string.
+// Value is a stored record. A nil *Value denotes absence, including in CAS.
 type Value struct {
-	Present bool   `zid:"0"`
-	Data    string `zid:"1"`
+	Key   string   `zid:"0"`
+	Value []byte   `zid:"1"`
+	Hlc   tube.HLC `zid:"2"`
+	Vtyp  uint64   `zid:"3"`
 }
 
 type Request struct {
 	Key    string `zid:"0"`
 	ID     uint64 `zid:"1"`
 	Kind   Kind   `zid:"2"`
-	Expect Value  `zid:"3"`
-	Write  Value  `zid:"4"`
+	Expect *Value `zid:"3"`
+	Write  *Value `zid:"4"`
 }
 
 type Result struct {
-	Before  Value `zid:"0"`
-	Swapped bool  `zid:"1"`
+	Before  *Value `zid:"0"`
+	Swapped bool   `zid:"1"`
+}
+
+// LogEntry records the origin-assigned version alongside the original command.
+// Replaying a receipt must never consult the clock.
+type LogEntry struct {
+	Request Request  `zid:"0"`
+	Hlc     tube.HLC `zid:"1"`
 }
 
 type Tag struct {
@@ -54,12 +63,12 @@ type Message struct {
 	Key  string              `zid:"3"`
 	Kind MessageKind         `zid:"4"`
 	Tag  Tag                 `zid:"5"`
-	Log  []Request           `zid:"6"`
+	Log  []LogEntry          `zid:"6"`
 }
 
 // SnapshotReply distinguishes an uninstalled shadow from an empty sealed donor.
 type SnapshotReply struct {
-	Available   bool                 `zid:"0"`
-	Uninstalled bool                 `zid:"1"`
-	Keys        map[string][]Request `zid:"2"`
+	Available   bool                  `zid:"0"`
+	Uninstalled bool                  `zid:"1"`
+	Keys        map[string][]LogEntry `zid:"2"`
 }

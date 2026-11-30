@@ -1,6 +1,6 @@
 //go:build synctest
 
-package revamp
+package hermes
 
 import (
 	"context"
@@ -82,7 +82,7 @@ func checkCircuitO3(t *testing.T, clus *tube.TubeCluster, a, b, c *Service) {
 	for i := range 80 {
 		read.ID = uint64(2 + i)
 		got, done, err := c.localTry(read)
-		if done && err == nil && got.Before == q.Write {
+		if done && err == nil && resultMatches(q.Key, got, Result{Before: q.Write}) {
 			a.replica.mu.Lock()
 			originValid := a.replica.cell(q.Key).valid
 			a.replica.mu.Unlock()
@@ -128,7 +128,7 @@ func checkCircuitReconnect(t *testing.T, clus *tube.TubeCluster, src, dst *Servi
 	defer stop()
 	for {
 		got, done, err := peer.Call(recovery, addr, id, q)
-		if err == nil && done && got.Before == Bytes("two") {
+		if err == nil && done && resultMatches(q.Key, got, Result{Before: Bytes("two")}) {
 			break
 		}
 		if recovery.Err() != nil {
@@ -145,14 +145,15 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clus, _, leader, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
 		defer clus.Close()
-		do := func(s *Service, q Request, want Result) {
+		do := func(s *Service, q Request, want Result) Result {
 			t.Helper()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			got, err := s.Do(ctx, q)
-			if err != nil || got != want {
+			if err != nil || !resultMatches(q.Key, got, want) {
 				t.Fatalf("request %+v got %+v, %v; want %+v", q, got, err, want)
 			}
+			return got
 		}
 		a, stopA := startMember(t, clus, "member-a")
 		if _, err := Attach(t.Context(), a.member, a.period); err == nil {
@@ -160,6 +161,15 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		}
 		defer stopA()
 		waitInstalled(t, a, 1)
+		record := &Value{Key: "typed", Value: []byte{0, 0xff, 0}, Vtyp: 1<<63 + 7}
+		put := record.clone()
+		put.Hlc = tube.HLC(time.Now().Add(time.Hour).UnixNano())
+		do(a, Request{Key: record.Key, ID: 1, Kind: Put, Write: put}, Result{})
+		read := Request{Key: record.Key, ID: 2}
+		stored := do(a, read, Result{Before: record}).Before
+		if stored.Hlc <= put.Hlc {
+			t.Fatal("write did not advance past the caller's HLC")
+		}
 		do(a, Request{Key: "k", ID: 1, Kind: CAS, Write: Bytes("one")}, Result{Swapped: true})
 		b, stopB := startMember(t, clus, "member-b")
 		defer stopB()
@@ -171,6 +181,7 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		waitInstalled(t, a, 3)
 		waitInstalled(t, b, 3)
 		waitInstalled(t, c, 3)
+		do(c, read, Result{Before: stored})
 		do(c, Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("one"), Write: Bytes("two")}, Result{Before: Bytes("one"), Swapped: true})
 		checkCircuitO3(t, clus, a, b, c)
 		// Partition C's input. Two concurrent origins can invalidate one
@@ -198,16 +209,17 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		if err := clus.Cfg.RpcCfg.GetSimnet().AllHealthy(true, true); err != nil {
 			t.Fatal(err)
 		}
-		seen := map[Value]bool{}
+		var missing, one bool
 		for range 2 {
 			out := <-responses
 			if out.err != nil {
 				t.Fatal(out.err)
 			}
-			seen[out.result.Before] = true
+			missing = missing || out.result.Before == nil
+			one = one || resultMatches("counter", out.result, Result{Before: Bytes("\x01")})
 		}
-		if !seen[Value{}] || !seen[Bytes("\x01")] {
-			t.Fatalf("two concurrent increments returned %v", seen)
+		if !missing || !one {
+			t.Fatalf("increment receipts missing=%t one=%t", missing, one)
 		}
 
 		checkCircuitReconnect(t, clus, b, c)
@@ -217,6 +229,8 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		<-clus.Nodes[leader].Halt.Done.Chan
 		waitInstalled(t, b, 2)
 		waitInstalled(t, c, 2)
+		read.ID++
+		do(b, read, Result{Before: stored})
 		do(b, Request{Key: "counter", ID: 22}, Result{Before: Bytes("\x02")})
 		do(b, Request{Key: "k", ID: 4}, Result{Before: Bytes("two")})
 		do(c, Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("one"), Write: Bytes("two")}, Result{Before: Bytes("one"), Swapped: true})

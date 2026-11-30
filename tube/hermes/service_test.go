@@ -1,4 +1,4 @@
-package revamp
+package hermes
 
 import "testing"
 

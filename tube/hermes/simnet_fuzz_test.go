@@ -1,6 +1,6 @@
 //go:build synctest
 
-package revamp
+package hermes
 
 import (
 	"context"
@@ -78,7 +78,7 @@ func simnetClient(ctx context.Context, peers []*Service, dest, client int, q Req
 			continue
 		}
 		out.op.Output, out.op.Return = got, clock.Add(1)
-		if checkReceipt && got != lost {
+		if checkReceipt && (got.Swapped != lost.Swapped || !got.Before.Equal(lost.Before)) {
 			out.err = fmt.Errorf("retry returned %+v after lost reply %+v", got, lost)
 		}
 		return out
@@ -157,9 +157,9 @@ func runSimnetSeed(t *testing.T, seed int64, steps int) {
 			out := make(chan simnetResponse, count)
 			for i := range count {
 				q := Request{Key: strconv.Itoa(commands.Intn(8)), ID: uint64(offset + i + 1), Kind: Kind(commands.Intn(4))}
-				q.Write = Bytes(string([]byte{byte(commands.Intn(3))}))
+				q.Write = &Value{Key: q.Key, Value: []byte{byte(commands.Intn(3))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 				if commands.Intn(2) == 0 {
-					q.Expect = Bytes(string([]byte{byte(commands.Intn(3))}))
+					q.Expect = &Value{Key: q.Key, Value: []byte{byte(commands.Intn(3))}, Vtyp: q.ID % 2}
 				}
 				dest := commands.Intn(n)
 				lose := q.Kind != Read && commands.Intn(5) == 0

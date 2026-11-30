@@ -1,4 +1,4 @@
-# Hermes revamp · 30 November 2026
+# Hermes · 30 November 2026
 
 The unit of atomicity is one key, as in §3.6 of hermes.pdf. A client supplies a stable operation ID and an immutable command. Read returns the current value, put replaces it, and compare-and-swap returns the observed prior value and whether the replacement took effect. A failed comparison is a completed operation. Fetch-add returns the old value and installs the sum. The Go wire format interprets input bytes as unsigned big-endian magnitudes. Missing and empty operands represent zero, and the result uses the minimal byte encoding. The reference object retains receipts so that retrying an increment after losing the reply increments exactly once. Initial absence is a distinct value. Transactions spanning several keys would require another protocol.
 
@@ -42,7 +42,7 @@ OperatingLeaseRenewCh now delivers OperatingLeaseRenewal with a value copy of th
 1. Mechanize the certificate lemma from local transitions in Lean for arbitrary finite membership and timestamp order. Extend it through repeated heights, replay, the activation boundary and the client history. Keep abstract histories out of protocol guards. State every fairness and survival hypothesis.
 2. Model independent local views, shadow admission, old packets, crash, dropped/retried messages, staggered grants, seals and competing activators in TLA+. Check safety across churn without fairness. Check eventual completion from invocation after membership and links stabilize, including a stalled reader, the original coordinator disappearing and response loss. A finite workload must drain. Examine starvation under sustained competing RMWs separately from finite-workload progress. Unrestricted partition liveness is impossible with local reads and all-member replication.
 3. Run Lean with warnings as errors. Audit theorem axioms and the refinement from wire-level guards. Run exhaustive TLC with temporal checks and record bounds and graph sizes. Include deliberately broken controls for stale certificates and missing retransmission. A passing round lemma or fixed-view instance is an intermediate result. The fresh Go implementation starts after the design gates pass.
-4. Implement a serialized, per-replica Go state machine with an injected clock and explicit outbound messages. Use it in both the network service and deterministic simulator. Route membership through the actual RMember adapter, including the czar itself. Keep the package and tests inside revamp.
+4. Implement a serialized, per-replica Go state machine with an injected clock and explicit outbound messages. Use it in both the network service and deterministic simulator. Route membership through the actual RMember adapter, including the czar itself. Keep the package and tests inside tube/hermes.
 
 ## Test plan
 
@@ -75,20 +75,26 @@ The correspondence between models and Go is checked through shared transition ru
 | [critique.md](../critique.md) | `TestO3ContendingReadBeforeCoordinatorCommit` and `TestO3QueuedWriterStartsOnLastPeerACK` exercise reachable O3 decisions during conflicts. The stale-certificate mutation in `proof/check.sh` keeps the voter identities and reuses a round in a new view. TLC must find the bad history. |
 | [critique2.md](../critique2.md) | `TestCoordinatorCrashCuts` loses the origin at six points. `TestEarlyValidationReplay` discards VAL and ACK traffic while the origin stays alive. `TestTubeMembershipAndActivation` runs the real membership, checkpoint, lease and retry paths through a partition, competing increments and failover. |
 
-## Running the revamp
+## Running Hermes
+
+Hermes stores a record with `Key string`, `Value []byte`, `Hlc tube.HLC`, and `Vtyp uint64`. The request key selects the register and fills an omitted record key. A nil record denotes absence. A non-nil record with zero bytes is present. Put and successful CAS store the supplied bytes and user-defined type. Fetch-add retains the existing counter's type or takes the operand's type when creating a counter.
+
+The origin assigns a fresh HLC to each successful update, advancing past the caller's timestamp and versions it has learned. The chosen version travels with the command in INV and in checkpoints. Reads return the stored version. A retried update returns the prior record and version from its original receipt. CAS compares the bytes and type, and a nonzero expected HLC also requires that exact version. Using a previously read nonzero version as the expectation detects an intervening write of identical bytes. The Hermes proposal tag still orders concurrent candidates.
+
+Earlier Tube checkpoints with string values load with zero HLC and type. Live peers in one Hermes data view must use the same wire format.
 
 From `tube/hermes`, run long fault campaigns with the ordinary Go test harness. This example gives each of five clients 1,000 operations in each scenario.
 
 ```sh
 SCEN0=101 SCEN_BATCH=4 HERMES_SIMNET_STEPS=5000 \
-  go test -tags synctest -run '^TestSimnetFaultSchedules$' -count=1 -v -timeout=2h ./revamp
+  go test -tags synctest -run '^TestSimnetFaultSchedules$' -count=1 -v -timeout=2h .
 ```
 
 `SCEN0` selects the first seed, `SCEN_BATCH` counts consecutive scenarios, and `HERMES_SIMNET_STEPS` sets the total client operations per scenario. To replay one scenario, keep its operation count, set `SCEN0` to its seed and use `SCEN_BATCH=1`. The seed fixes the client commands and the fault schedule. Goroutine interleavings can vary between runs.
 
-For the proof checks, set `TLA2TOOLS_JAR` and run `revamp/proof/check.sh`. Run `go test -tags synctest -race ./revamp` for the regression suite. The optional Go fuzz target `FuzzSimnetFaultSchedule` uses 25 client operations for short smoke runs.
+For the proof checks, set `TLA2TOOLS_JAR` and run `./proof/check.sh`. Run `go test -tags synctest -race .` for the regression suite. The optional Go fuzz target `FuzzSimnetFaultSchedule` uses 25 client operations for short smoke runs.
 
-Start one `tube.NewRMember(tablespace, cfg)` per replica, call `revamp.Attach(ctx, member, retryInterval)`, then run `Service.Run`. Submit requests with `Service.Do`. Each restart needs a fresh RMember. An uncontended read returns locally. Invalidations, direct O3 acknowledgments and validations are one-way Greenpack fragments on reusable rpc25519 circuits. Forwarded requests and donor snapshots correlate replies on the requesting circuit.
+Start one `tube.NewRMember(tablespace, cfg)` per replica, call `hermes.Attach(ctx, member, retryInterval)`, then run `Service.Run`. Submit requests with `Service.Do`. Each restart needs a fresh RMember. An uncontended read returns locally. Invalidations, direct O3 acknowledgments and validations are one-way Greenpack fragments on reusable rpc25519 circuits. Forwarded requests and donor snapshots correlate replies on the requesting circuit.
 
 `Service.Run` owns the membership upcalls. Client calls, incoming circuit readers and the retry timer can run concurrently. They take `Replica.mu` to apply one local transition at a time. The rpc25519 transport also has a send loop for each connection. When two callers discover the same missing route, a per-destination channel lets one dial and publish it. The waiting caller rechecks the route. A send on an established circuit bypasses this gate.
 
@@ -114,6 +120,6 @@ Four deliberately broken runs produced counterexamples. Accepting an untagged gr
 
 The original 4,096 seeded schedules and 4,892 Go fuzz cases exercised the in-memory replica scheduler. Only the membership side of the original integration test used Simnet. Those figures count in-memory runs.
 
-With the circuit transport, the custom Simnet harness passed seeds 1–100 at 25 client operations each, seeds 0–31 at 1,000 each, and seeds 101–104 at 5,000 each. Porcupine accepted the histories for all 54,500 workload operations and the 5,440 final reads across replicas. The race-enabled revamp suite passed, and the circuit integration test passed 20 repetitions. The supplemental Go fuzz smoke run passed 150 cases.
+With the circuit transport, the custom Simnet harness passed seeds 1–100 at 25 client operations each, seeds 0–31 at 1,000 each, and seeds 101–104 at 5,000 each. Porcupine accepted the histories for all 54,500 workload operations and the 5,440 final reads across replicas. The race-enabled Hermes suite passed, and the circuit integration test passed 20 repetitions. The supplemental Go fuzz smoke run passed 150 cases.
 
 Simnet exposed two startup and recovery defects. A joining RMember could enter follower mode before it discovered that the czar lease had expired. It now accepts the roster before entering that state. Concurrent circuit setup also exposed a network-held dial mutex that could stall virtual time. rpc25519 serializes dials to a missing destination with a cancellable channel. The existing-route path bypasses it.

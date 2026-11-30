@@ -1,4 +1,4 @@
-package revamp
+package hermes
 
 import (
 	"context"
@@ -52,9 +52,9 @@ func (s *simulation) event(format string, args ...any) {
 func (s *simulation) call(i int) {
 	key := fmt.Sprint(s.rng.Intn(2))
 	q := Request{Key: key, ID: uint64(s.serial + 1), Kind: Kind(s.rng.Intn(4))}
-	q.Write = Bytes(string([]byte{byte(s.rng.Intn(4))}))
+	q.Write = &Value{Key: q.Key, Value: []byte{byte(s.rng.Intn(4))}, Hlc: tube.HLC(q.ID), Vtyp: q.ID % 2}
 	if s.rng.Intn(2) == 0 {
-		q.Expect = Bytes(string([]byte{byte(s.rng.Intn(4))}))
+		q.Expect = &Value{Key: q.Key, Value: []byte{byte(s.rng.Intn(4))}, Vtyp: q.ID % 2}
 	}
 	s.event("call client=%d req=%+v", i, q)
 	s.users[i] = &pendingCall{q, s.serial}
@@ -247,23 +247,59 @@ func (s *simulation) run(steps int) {
 	s.t.Fatalf("work did not drain after recovery\n%s", s.trace.String())
 }
 
-// This checker only consumes invocation/return intervals and external values.
+// The assigned version becomes observable through the next read or receipt.
+// Until then the response must exceed the previous version and the caller's clock.
+type registerState struct {
+	present             bool
+	data                string
+	vtyp                uint64
+	version, lowerBound tube.HLC
+}
+
 var registerModel = porc.Model{
-	Init: func() any { return Value{} },
+	Init: func() any { return registerState{} },
 	Step: func(state, input, output any) (bool, any) {
-		prev, q, got := state.(Value), input.(Request), output.(Result)
-		success := q.Kind == CAS && q.Expect == prev
-		next := prev
-		switch {
-		case q.Kind == Put || success:
-			next = q.Write
-		case q.Kind == FetchAdd:
-			a, b := new(big.Int), new(big.Int)
-			a.SetBytes([]byte(prev.Data))
-			b.SetBytes([]byte(q.Write.Data))
-			next = Bytes(string(a.Add(a, b).Bytes()))
+		prev, q, got := state.(registerState), input.(Request), output.(Result)
+		v := got.Before
+		if prev.present != (v != nil) {
+			return false, prev
 		}
-		return got.Before == prev && got.Swapped == success, next
+		if v != nil {
+			if v.Key != q.Key || v.Vtyp != prev.vtyp || string(v.Value) != prev.data ||
+				v.Hlc <= prev.lowerBound || prev.version != 0 && v.Hlc != prev.version {
+				return false, prev
+			}
+			prev.version = v.Hlc
+		}
+		match := q.Expect == nil && !prev.present
+		if q.Expect != nil && prev.present {
+			match = q.Expect.Vtyp == prev.vtyp && string(q.Expect.Value) == prev.data &&
+				(q.Expect.Hlc == 0 || q.Expect.Hlc == prev.version)
+		}
+		success := q.Kind == CAS && match
+		if got.Swapped != success {
+			return false, prev
+		}
+		if q.Kind == Read || q.Kind == CAS && !success {
+			return true, prev
+		}
+
+		next := registerState{lowerBound: max(prev.lowerBound, prev.version)}
+		if q.Expect != nil {
+			next.lowerBound = max(next.lowerBound, q.Expect.Hlc)
+		}
+		if q.Write != nil {
+			next.present, next.data, next.vtyp = true, string(q.Write.Value), q.Write.Vtyp
+			next.lowerBound = max(next.lowerBound, q.Write.Hlc)
+		}
+		if q.Kind == FetchAdd {
+			delta, old := new(big.Int).SetBytes([]byte(next.data)), new(big.Int).SetBytes([]byte(prev.data))
+			next.present, next.data = true, string(old.Add(old, delta).Bytes())
+			if prev.present {
+				next.vtyp = prev.vtyp
+			}
+		}
+		return true, next
 	},
 }
 

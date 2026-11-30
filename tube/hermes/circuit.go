@@ -1,4 +1,4 @@
-package revamp
+package hermes
 
 import (
 	"context"
@@ -13,7 +13,7 @@ import (
 // A member's application peer shares the Tube client's rpc25519 server.
 // Naming the service for the Tube incarnation binds both ends even if a
 // server address is reused. Each direction reuses its own outbound circuit.
-const servicePrefix = "hermes-revamp-"
+const servicePrefix = "hermes-"
 
 const (
 	deliverOp = iota + 1
@@ -52,7 +52,7 @@ func startCircuitPeer(s *Service) (*circuitPeer, error) {
 		cancel()
 		return nil, err
 	}
-	local, err := api.StartLocalPeer(ctx, service, "1", nil, node.MyPeer.PeerName, true)
+	local, err := api.StartLocalPeer(ctx, service, "", nil, node.MyPeer.PeerName, true)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -194,7 +194,7 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 		l.err = context.DeadlineExceeded
 	} else {
 		l.ckt, _, _, _, l.err = p.local.PeerAPI.StartRemotePeerAndGetCircuit(p.local, "hermes", "", nil,
-			servicePrefix+id, "1", addr, wait, true, nil, true)
+			servicePrefix+id, "", addr, wait, true, nil, true)
 	}
 	if l.err != nil {
 		p.forget(id, l)

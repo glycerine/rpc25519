@@ -1,4 +1,4 @@
-package revamp
+package hermes
 
 import (
 	"bytes"
@@ -80,8 +80,8 @@ func (s *tubeStore) Load(ctx context.Context) (Checkpoint, int64, error) {
 		_, _, _, _, _, _ = s.client.HelperFindLeader(ctx, s.cfg, "", false, tube.KEEP_CKT_ONLY_IF_LEADER)
 		return Checkpoint{}, 0, err
 	}
-	var cp Checkpoint
-	if err := gob.NewDecoder(bytes.NewReader(t.Val)).Decode(&cp); err != nil {
+	cp, err := decodeCheckpoint(t.Val)
+	if err != nil {
 		return cp, 0, err
 	}
 	if t.VersionRead <= 0 {
@@ -90,11 +90,64 @@ func (s *tubeStore) Load(ctx context.Context) (Checkpoint, int64, error) {
 	return cp, t.VersionRead, nil
 }
 
+const checkpointFormat uint8 = 1
+
+func decodeCheckpoint(data []byte) (Checkpoint, error) {
+	var cp Checkpoint
+	dec := gob.NewDecoder(bytes.NewReader(data))
+	var format uint8
+	if err := dec.Decode(&format); err == nil {
+		if format != checkpointFormat {
+			return cp, fmt.Errorf("unsupported Hermes checkpoint format %d", format)
+		}
+		err = dec.Decode(&cp)
+		return cp, err
+	}
+	// The original stream starts directly with a checkpoint struct. Its
+	// ordered commands reconstruct receipts, including present empty values.
+	type oldValue struct {
+		Present bool
+		Data    string
+	}
+	var old struct {
+		Roster Roster
+		Keys   map[string][]struct {
+			Key           string
+			ID            uint64
+			Kind          Kind
+			Expect, Write oldValue
+		}
+	}
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&old); err != nil {
+		return cp, err
+	}
+	value := func(key string, v oldValue) *Value {
+		if !v.Present {
+			return nil
+		}
+		return &Value{Key: key, Value: []byte(v.Data)}
+	}
+	cp.Roster = old.Roster
+	cp.Keys = make(map[string][]LogEntry, len(old.Keys))
+	for key, log := range old.Keys {
+		entries := make([]LogEntry, len(log))
+		for i, q := range log {
+			entries[i].Request = Request{Key: q.Key, ID: q.ID, Kind: q.Kind, Expect: value(q.Key, q.Expect), Write: value(q.Key, q.Write)}
+		}
+		cp.Keys[key] = entries
+	}
+	return cp, nil
+}
+
 func (s *tubeStore) Publish(ctx context.Context, version int64, cp Checkpoint) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var b bytes.Buffer
-	if err := gob.NewEncoder(&b).Encode(cp); err != nil {
+	enc := gob.NewEncoder(&b)
+	if err := enc.Encode(checkpointFormat); err != nil {
+		return err
+	}
+	if err := enc.Encode(cp); err != nil {
 		return err
 	}
 	if version == 0 {
@@ -132,9 +185,9 @@ func (r *Replica) snapshot(source tube.RMVersionTuple) SnapshotReply {
 	if !r.data.View.VersionEqual(&source) {
 		return SnapshotReply{}
 	}
-	keys := make(map[string][]Request, len(r.cells))
+	keys := make(map[string][]LogEntry, len(r.cells))
 	for k, c := range r.cells {
-		keys[k] = slices.Clone(c.log)
+		keys[k] = cloneLog(c.log)
 	}
 	return SnapshotReply{Available: true, Keys: keys}
 }
