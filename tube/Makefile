@@ -8,6 +8,7 @@ all:
 	cd cmd/tubeadd; go install
 	cd cmd/member; go install
 	cd cmd/hermes; go install
+	cd cmd/zeus; go install
 
 wasm:
 	GOTRACEBACK=all GOEXPERIMENT=synctest GOOS=wasip1 GOARCH=wasm  goj test -c -o tube.test.wasm -tags goj -tags synctest
