@@ -35,6 +35,8 @@ type circuitPeer struct {
 }
 
 type peerLink struct {
+	ctx     context.Context
+	stop    context.CancelFunc
 	ready   chan struct{} // closed once the dial has either installed ckt or failed
 	ckt     *rpc.Circuit
 	client  *rpc.Client
@@ -132,12 +134,18 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 			return nil, ErrUnavailable
 		}
 	}
-	l = &peerLink{ready: make(chan struct{})}
+	life, stop := context.WithCancel(p.ctx)
+	l = &peerLink{ctx: life, stop: stop, ready: make(chan struct{})}
 	p.links[id] = l
 	p.mu.Unlock()
 
-	l.ckt, l.client, l.err = p.dial(ctx, id, addr)
+	dialCtx, endDial := context.WithCancel(ctx)
+	endOnRetire := context.AfterFunc(l.ctx, endDial)
+	l.ckt, l.client, l.err = p.dial(dialCtx, l.ctx, id, addr)
+	endOnRetire()
+	endDial()
 	if l.err != nil {
+		l.stop()
 		p.forget(id, l)
 	} else {
 		go p.readReplies(id, l)
@@ -149,7 +157,7 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 // Each outgoing circuit owns its physical client. Losing bytes on a
 // stream can leave even new circuit handshakes unreadable. Closing this
 // client then opens a fresh stream without disturbing Tube's circuits.
-func (p *circuitPeer) dial(ctx context.Context, id, addr string) (*rpc.Circuit, *rpc.Client, error) {
+func (p *circuitPeer) dial(ctx, life context.Context, id, addr string) (*rpc.Circuit, *rpc.Client, error) {
 	endpoint, err := url.Parse(addr)
 	if err != nil || endpoint.Host == "" {
 		return nil, nil, ErrUnavailable
@@ -173,7 +181,7 @@ func (p *circuitPeer) dial(ctx context.Context, id, addr string) (*rpc.Circuit, 
 		cli.Close()
 		return nil, nil, err
 	}
-	local, err := cli.PeerAPI.StartLocalPeer(p.ctx, name, "", nil, p.local.PeerName, true)
+	local, err := cli.PeerAPI.StartLocalPeer(life, name, "", nil, p.local.PeerName, true)
 	if err != nil {
 		cli.Close()
 		return nil, nil, err
@@ -184,6 +192,19 @@ func (p *circuitPeer) dial(ctx context.Context, id, addr string) (*rpc.Circuit, 
 		return nil, nil, err
 	}
 	return c, cli, nil
+}
+
+// Stop links to departed incarnations even if an idle connection never
+// reports their departure. A recovery request can temporarily redial one.
+func (p *circuitPeer) retireAbsent(members map[string]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for id, l := range p.links {
+		if members[id] == "" {
+			delete(p.links, id)
+			l.stop()
+		}
+	}
 }
 
 func (p *circuitPeer) forget(id string, l *peerLink) {
@@ -197,6 +218,7 @@ func (p *circuitPeer) forget(id string, l *peerLink) {
 func (p *circuitPeer) readReplies(id string, l *peerLink) {
 	c := l.ckt
 	defer p.forget(id, l)
+	defer l.stop()
 	defer l.client.Close()
 	defer c.Close(nil)
 	for {
@@ -215,7 +237,7 @@ func (p *circuitPeer) readReplies(id string, l *peerLink) {
 			return
 		case <-c.Halt.ReqStop.Chan:
 			return
-		case <-p.ctx.Done():
+		case <-l.ctx.Done():
 			return
 		}
 	}

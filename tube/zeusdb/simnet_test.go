@@ -358,13 +358,29 @@ func runSchedule(t *testing.T, seed int64, steps int) {
 				waitRoster(t, p, n)
 			}
 		}
+		// A delayed Tube upcall can change the view between the roster
+		// poll and a final snapshot. Sample every surviving member within
+		// a single deadline, including time spent waiting for its new lease.
 		for i, p := range peers {
-			op := run(p, Transaction{txGet("0"), txGet("1"), txGet("2"), txGet("3")}, i)
-			if op.Output.(observedResult).err != nil {
-				logPeers(t, peers)
-				t.Fatal("final snapshot unavailable", op.Output.(observedResult).err)
+			tx := Transaction{txGet("0"), txGet("1"), txGet("2"), txGet("3")}
+			op := porc.Operation{ClientId: i, Input: tx, Call: clock.Add(1)}
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			for {
+				res, err := p.Transact(ctx, tx)
+				if err == nil {
+					op.Output = observedResult{res: res}
+					op.Return = clock.Add(1)
+					history = append(history, op)
+					break
+				}
+				if ctx.Err() != nil || (!errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrOutcomeUnknown)) {
+					cancel()
+					logPeers(t, peers)
+					t.Fatal("final snapshot unavailable", err)
+				}
+				time.Sleep(100 * time.Millisecond)
 			}
-			history = append(history, op)
+			cancel()
 		}
 		for i := range history {
 			if errors.Is(history[i].Output.(observedResult).err, ErrOutcomeUnknown) {

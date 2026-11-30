@@ -24,11 +24,11 @@ Tube RMember/czar supplies grants and roster incarnations. Compare CzarLeaseEpoc
 
 On reconfiguration fence the prior view, including the prescribed lease/drift interval. Each old data member retained in the new roster seals its old disk image against further changes and reports its contiguous installed prefix per origin. Snapshot an authoritative full copy as a baseline. Collect reports from every retained old member. A fresh process with exclusive access to an authorized old disk can also contribute evidence. If there are no retained members, require at least one such sealed witness to the prior manifest. An old member that never installed that manifest can attest to the prior checkpoint as baseline. A never-installed member could not have acknowledged an old transaction. An empty brand-new disk provides no such evidence.
 
-For each origin extend the baseline to the largest contiguous prefix in the collected reports. Use the original immutable, whole-transaction R-INVs, in pipeline order. Retain applied R-INVs on disk until validation. If any baseline lacks a slot, all-member publication of that slot was impossible, so its applied R-INV is still available at the witness reporting it. At most one bounded tail per origin requires replay. A drained ownership handoff ensures outstanding writes to the same footprint belong to one pipeline. Apply complete patches before reopening reads; copying the highest value of each key independently could split a transaction. Publish one recovered checkpoint by Tube CAS. All new members install the same checkpoint. Delayed old packets cannot contribute to a new certificate. Restart stream counters and ownership generation in the new view namespace. This preserves both acknowledged transactions and pending transactions applied by a surviving witness, including when a different witness lacks those transactions.
+For each origin extend the baseline to the largest contiguous prefix in the collected reports. Use the original immutable, whole-transaction R-INVs, in pipeline order. Retain applied R-INVs on disk until validation. If any baseline lacks a slot, all-member publication of that slot was impossible, so its applied R-INV is still available at the witness reporting it. At most one bounded tail per origin requires replay. A drained ownership handoff ensures outstanding writes to the same footprint belong to one pipeline. Apply complete patches before reopening reads. Copying the highest value of each key independently could split a transaction. Publish one recovered checkpoint by Tube CAS. All new members install the same checkpoint. Delayed old packets cannot contribute to a new certificate. Restart stream counters and ownership generation in the new view namespace. This preserves both acknowledged transactions and pending transactions applied by a surviving witness, including when a different witness lacks those transactions.
 
 ### Availability during a persistent partition
 
-An old-view commit can stall awaiting an unreachable follower. Zeus §§3.1, 4.1 and 5.1 use leased membership to change the epoch, remove excluded replicas from the follower set and replay pending invalidations applied by survivors. Ownership can transfer to a new live coordinator. Implement the same availability contract on the component that can reach a Tube Raft quorum, form a stable RMember roster, communicate among its admitted data replicas and recover authoritative old data. The network split may persist indefinitely. After the old authority expires, the authorized component must complete recovered work and serve new transactions. An excluded component ceases serving after lease expiry. The paper assumes a reliable membership service; the Raft quorum is specific to our Tube implementation. [Zeus paper](zeusdb.pdf)
+An old-view commit can stall awaiting an unreachable follower. Zeus §§3.1, 4.1 and 5.1 use leased membership to change the epoch, remove excluded replicas from the follower set and replay pending invalidations applied by survivors. Ownership can transfer to a new live coordinator. Implement the same availability contract on the component that can reach a Tube Raft quorum, form a stable RMember roster, communicate among its admitted data replicas and recover authoritative old data. The network split may persist indefinitely. After the old authority expires, the authorized component must complete recovered work and serve new transactions. An excluded component ceases serving after lease expiry. The paper assumes a reliable membership service. The Raft quorum is specific to our Tube implementation. [Zeus paper](zeusdb.pdf)
 
 For example, in a split of three colocated Tube voters and data members A, B and C, A may remain isolated permanently. B and C can form a quorum. If only A and B applied an R-INV, B must contribute it to recovery even if C supplies the baseline. A subsequent transaction on B and C must finish before A reconnects. When no component can obtain membership authority, or every authoritative old copy is inaccessible, there is no safe write-progress guarantee. A data-plane-only cut that leaves both endpoints renewing membership also needs resolution: while both remain admitted, all-member commit requires connectivity between them. A data-plane timeout alone grants no power to evict a member.
 
@@ -55,7 +55,7 @@ Progress assumes a suffix with stable membership, operating leases long enough t
 
 ## Cross-check against the authors' specification
 
-Reviewed commit `1dc21c5365ec44553e0aeba1a667204bdb5a3a12`. The published ownership model represents role vectors and contention, with a separate failure module for replays. The base ownership module leaves its liveness formula commented out. The reliable-commit module checks agreement of valid copies, owner exclusivity and version properties. It omits pipelining. A stuttering execution satisfies its behavior specification; its invariant checks alone cannot establish eventual completion. [Ownership](https://github.com/ease-lab/Zeus/blob/1dc21c5365ec44553e0aeba1a667204bdb5a3a12/ownership_protocol/ZeusOwnership.tla) · [Failure recovery](https://github.com/ease-lab/Zeus/blob/1dc21c5365ec44553e0aeba1a667204bdb5a3a12/ownership_protocol/ZeusOwnershipFaults.tla) · [Reliable commit](https://github.com/ease-lab/Zeus/blob/1dc21c5365ec44553e0aeba1a667204bdb5a3a12/reliable_commit_ptrotocol/ZeusReliableCommit.tla)
+Reviewed commit `1dc21c5365ec44553e0aeba1a667204bdb5a3a12`. The published ownership model represents role vectors and contention, with a separate failure module for replays. The base ownership module leaves its liveness formula commented out. The reliable-commit module checks agreement of valid copies, owner exclusivity and version properties. It omits pipelining. A stuttering execution satisfies its behavior specification. Its invariant checks alone cannot establish eventual completion. [Ownership](https://github.com/ease-lab/Zeus/blob/1dc21c5365ec44553e0aeba1a667204bdb5a3a12/ownership_protocol/ZeusOwnership.tla) · [Failure recovery](https://github.com/ease-lab/Zeus/blob/1dc21c5365ec44553e0aeba1a667204bdb5a3a12/ownership_protocol/ZeusOwnershipFaults.tla) · [Reliable commit](https://github.com/ease-lab/Zeus/blob/1dc21c5365ec44553e0aeba1a667204bdb5a3a12/reliable_commit_ptrotocol/ZeusReliableCommit.tla)
 
 | Property or protocol case | Independent check in this directory |
 | --- | --- |
@@ -67,3 +67,48 @@ Reviewed commit `1dc21c5365ec44553e0aeba1a667204bdb5a3a12`. The published owners
 | Paper mechanisms specialized here | The common-case single-owner local execution and one-round reliable publication remain. Full replication removes sparse follower gaps and changes the failure domain. FIFO full-footprint migration replaces distributed per-object contention and backoff. These checks do not establish the paper's 1.5-RTT ownership cost. |
 
 Run `TLA2TOOLS_JAR=/absolute/path/to/tla2tools.jar ./proof/check.sh` with Java and the pinned Lean toolchain installed. The script checks the Lean proofs, runs exhaustive finite TLC models and requires deliberately broken variants to fail for their intended reasons. Tube consensus, clock-drift bounds, durable atomic YogaDB updates and fair service by the surviving components are environmental assumptions. These models alone do not establish that a Go handler observes those interfaces correctly. The implementation tests must drive real grants, storage and circuits.
+
+## Go implementation and checks
+
+[Attach and Run](service.go) bind the service to a dedicated Tube RMember. Start membership, call `zeusdb.Attach(ctx, member, retryInterval)`, and run `service.Run(ctx)` in a goroutine. Once Tube grants a leased view, submit an ordered `zeusdb.Transaction` through `service.Transact`. For example, this program creates two records atomically if the first key is absent.
+
+```go
+result, err := service.Transact(ctx, zeusdb.Transaction{
+    {Kind: zeusdb.Check, Key: "order/42"},
+    {Kind: zeusdb.Put, Key: "order/42", Value: &zeusdb.Value{Bytes: []byte("paid"), Vtyp: 1}},
+    {Kind: zeusdb.Put, Key: "receipt/42", Value: &zeusdb.Value{Bytes: []byte("issued"), Vtyp: 2}},
+})
+```
+
+Check `err` before inspecting `result.Applied`. A predicate miss returns the values observed through the failed check and discards staged writes. An invocation can return `ErrUnavailable` before admission. An `ErrOutcomeUnknown` after submission can have one effect. A caller that wishes to resolve an ambiguous write can read application state. The API has no indefinite request-ID deduplication contract.
+
+| Design action | Go entry point |
+| --- | --- |
+| Evaluate a private program and materialize its footprint | [Transaction, Op and evaluate](transaction.go) |
+| Install, publish, validate, serve a snapshot and grant ownership | [machine.install, progress, validate and handoff](protocol.go) |
+| Durable atomic acceptance, pending-slot retention, checkpoint installation | [replicaStore.accept, validate, snapshot and install](storage.go) |
+| Elect the checkpoint, collect sealed prefixes, replay missing slots | [Service.reconcile and recoverCut](membership.go) |
+| Exchange cumulative acknowledgments and retransmit immutable slots | [circuitPeer.dial, rpc and receive](circuit.go) |
+| Check one concrete overlapping two-key pipeline execution against Data actions | [Go trace generator](trace_test.go) and [TLA+ trace matcher](proof/Trace.tla) |
+
+The Go window is eight slots per origin. Each outgoing Zeus circuit runs on a reusable rpc25519 client that the service can redial independently after a broken stream. Requests, replies and snapshot transfers all travel over peer circuits. The RMember service remains responsible for membership and leases. The default ZeusDB directory is a sibling of Tube’s store. `ZEUSDB_DATA_DIR` can select the dedicated directory for a member. An overlapping path is rejected.
+
+The independently run TLC configurations covered 283 ownership states, 3,904 data states, 9,664 recurrent one-slot progress states, 131,296 recurrent two-slot progress states, 228 recovery states and 15 states in the permanently isolated coordinator scenario. The latter starts in a specific partial-install crash window. The Lean results quantify over arbitrary finite rosters and finite prefixes under the stated assumptions. For comparison, a separate bounded run of the authors’ reliable-commit invariants explored 25,429 states. Their fault-aware ownership model explored 105,570 states with one directory, three application nodes, one ownership version and at most one failure. These reference runs check safety.
+
+The deterministic Go regression holds a Tube voter and the original data coordinator isolated, permits only one surviving member to receive the first transaction's R-INV, then reads that recovered update and commits a fresh two-key write before healing. The subprocess restart test exits after a durable R-INV and before validation. The fault harness uses real rpc25519 simnet peers with reproducible workload and fault seeds. It checks whole transaction histories with an independent Porcupine model and reads all tested keys from every surviving member. Batches exercise dropped sends, deaf receivers, voter isolation, delayed traffic and incarnation replacement.
+
+Run from this directory.
+
+```sh
+go test -count=1 .
+SCEN_BATCH=3 go test -race -tags=synctest -count=1 .
+SCEN0=5 SCEN_BATCH=1 ZEUSDB_SIMNET_STEPS=1000 go test -tags=synctest -run '^TestSimnetSchedules$' -count=1 .
+```
+
+### Verification results on November 30
+
+All six design configurations passed before the Go implementation began. The final proof run also replayed nine observations from the Go pipeline in 13 TLC states, including the duplicate R-INV and receipt of an older R-VAL during a younger write. Six broken protocol variants and one corrupted Go observation each produced the expected counterexample. Lean 4.34.1 accepted the proofs and the axiom audit found no proof placeholders.
+
+The package passed its unit tests, the race-enabled integration suite and Go vet. The seeded simnet harness passed scenarios 0–99 at 96 client transactions each. Additional runs of seeds 5 and 102 completed 1,000 transactions each. These runs checked 11,600 generated transaction invocations plus the final multi-key reads. The permanent-partition test separately checked that B and C recovered the partially installed transaction and committed its successor with A still disconnected.
+
+Two integration failures changed the implementation. Manifest discovery now gives each configured Tube voter its own bounded probe after a failed read. An isolated voter could otherwise consume the discovery deadline. ZeusDB also owns the physical rpc25519 client behind each outgoing circuit so that a discarded stream can be redialed after the network recovers. Both fixes were exercised against the actual peers.

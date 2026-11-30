@@ -300,6 +300,7 @@ func (s *Service) reconcile(ctx context.Context) error {
 		if next.Keys == nil {
 			next.Keys = map[string]*Value{}
 		}
+		s.transport.retireAbsent(next.Roster.Members)
 		s.m = newMachine(s.id, next, s.disk, s.leased)
 	})
 }

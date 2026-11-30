@@ -42,6 +42,11 @@ func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service
 		return nil, ctx.Err()
 	case <-m.Ready.Chan:
 	}
+	select {
+	case <-m.Czar.Halt.ReqStop.Chan:
+		return nil, ErrUnavailable
+	default:
+	}
 	if _, ok := attached.LoadOrStore(m, true); ok {
 		return nil, errors.New("ZeusDB already attached to this incarnation")
 	}
@@ -157,6 +162,7 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 			if s.observed == nil || v.View.VersionGT(&s.observed.View) {
 				s.observed = &v
+				s.transport.retireAbsent(v.Members)
 				if s.m != nil {
 					s.m.abort(ErrUnavailable)
 					s.m = nil
