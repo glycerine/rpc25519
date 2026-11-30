@@ -81,11 +81,11 @@ func (s *Service) Run(ctx context.Context) error {
 	defer func() {
 		s.replica.expire()
 		cancel()
+		s.transport.close()
 		wg.Wait()
 		s.outMu.Lock()
 		s.sender = nil
 		s.outMu.Unlock()
-		s.transport.close()
 		s.writers.Wait()
 	}()
 	loop := func(work func(context.Context)) {

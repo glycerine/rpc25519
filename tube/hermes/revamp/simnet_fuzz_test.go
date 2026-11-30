@@ -46,7 +46,9 @@ func TestSimnetFaultSchedules(t *testing.T) {
 }
 
 func FuzzSimnetFaultSchedule(f *testing.F) {
-	f.Add(int64(3))
+	for _, seed := range []int64{3, -102, 89} {
+		f.Add(seed)
+	}
 	f.Fuzz(func(t *testing.T, seed int64) { runSimnetSeed(t, seed, 25) })
 }
 
@@ -191,7 +193,13 @@ func runSimnetSeed(t *testing.T, seed int64, steps int) {
 				fmt.Fprintf(&schedule, "replace host=%d\n", host)
 			}
 			for range count {
-				res := <-out
+				var res simnetResponse
+				select {
+				case res = <-out:
+				case <-ctx.Done():
+					cancel()
+					t.Fatalf("seed %d batch at offset %d exceeded its drain deadline", seed, offset)
+				}
 				if res.err != nil {
 					cancel()
 					for _, peer := range peers {

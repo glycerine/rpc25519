@@ -19,6 +19,7 @@ func startMember(t *testing.T, clus *tube.TubeCluster, name string) (*Service, f
 	cfg.PeerServiceName = tube.TUBE_CLIENT
 	cfg.ClockDriftBound = 500 * time.Millisecond
 	m := tube.NewRMember(t.Name(), &cfg)
+	m.TestingAmCzarCh = nil // This harness consumes the production membership upcalls.
 	m.Start()
 	ctx, cancel := context.WithCancel(context.Background())
 	s, err := Attach(ctx, m, 150*time.Millisecond)
@@ -29,8 +30,8 @@ func startMember(t *testing.T, clus *tube.TubeCluster, name string) (*Service, f
 	go func() { done <- s.Run(ctx) }()
 	stop := sync.OnceFunc(func() {
 		cancel()
-		<-done
 		m.Czar.Halt.RequestStop()
+		<-done
 		<-m.Czar.Halt.Done.Chan
 	})
 	return s, stop
@@ -93,6 +94,51 @@ func checkCircuitO3(t *testing.T, clus *tube.TubeCluster, a, b, c *Service) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("follower never published while coordinator input was partitioned")
+}
+
+// A timed-out request must release a circuit whose remote end has gone
+// silent. The next request to that incarnation reestablishes it.
+func checkCircuitReconnect(t *testing.T, clus *tube.TubeCluster, src, dst *Service) {
+	t.Helper()
+	id := dst.replica.id
+	addr := src.replica.target().Routes[id]
+	peer := src.transport
+	link, err := peer.link(t.Context(), id, addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst.member.TubeClient().DropSends(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	q := Request{ID: 100, Key: "k"}
+	_, _, err = peer.Call(ctx, addr, id, q)
+	cancel()
+	if healErr := clus.Cfg.RpcCfg.GetSimnet().AllHealthy(true, true); healErr != nil {
+		t.Fatal(healErr)
+	}
+	if err == nil {
+		t.Fatal("received a reply through a blocked sender")
+	}
+	peer.mu.Lock()
+	stale := peer.links[id] == link
+	peer.mu.Unlock()
+	if stale {
+		t.Fatal("timed-out circuit still eligible for reuse")
+	}
+	recovery, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	for {
+		got, done, err := peer.Call(recovery, addr, id, q)
+		if err == nil && done && got.Before == Bytes("two") {
+			break
+		}
+		if recovery.Err() != nil {
+			t.Fatalf("read after repair: done=%t got=%+v err=%v", done, got, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, _, err := peer.Call(t.Context(), addr, "previous-incarnation", q); err == nil {
+		t.Fatal("peer accepted a request for another incarnation at its address")
+	}
 }
 
 func TestTubeMembershipAndActivation(t *testing.T) {
@@ -163,6 +209,8 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		if !seen[Value{}] || !seen[Bytes("\x01")] {
 			t.Fatalf("two concurrent increments returned %v", seen)
 		}
+
+		checkCircuitReconnect(t, clus, b, c)
 
 		stopA()
 		clus.Nodes[leader].Close()

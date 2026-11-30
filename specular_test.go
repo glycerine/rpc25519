@@ -415,6 +415,37 @@ func TestDeadAutoClientLeavesNoTombstone(t *testing.T) {
 	}
 }
 
+// A second circuit can dial a destination while its first dial is waiting
+// for the network. The second caller's deadline must still be able to fire.
+func TestConcurrentAutoDialWaitHonorsContext(t *testing.T) {
+	onlyBubbled(t, func(t *testing.T) {
+		cfg := NewConfig()
+		cfg.ServerAutoCreateClientsToDialOtherServers = true
+		cfg.QuietTestMode = true
+		cfg.UseSimNet = true
+		cfg.ServerAddr = "127.0.0.1:0"
+		srv := NewServer("dial-wait", cfg)
+		if _, err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		defer cfg.GetSimnet().Close()
+		const dest = "peer-being-dialed"
+		gate := make(chan struct{}, 1)
+		gate <- struct{}{} // the first caller owns this destination
+		srv.autoCliDialGate.Store(dest, gate)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		defer cancel()
+		msg := NewMessage()
+		msg.HDR.Typ = CallPeerStartCircuit
+		msg.HDR.To = "simnet://" + dest
+		madeClient, _, err := srv.SendOneWayMessage(ctx, msg, 0, false)
+		if madeClient || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waiting dial madeClient=%t, err=%v", madeClient, err)
+		}
+	})
+}
+
 // CR-D-42: when a duplicate connection to the same address
 // died, deletePair removed the live connection's route too.
 func TestDeletePairOnlyRemovesItsOwnRoute(t *testing.T) {

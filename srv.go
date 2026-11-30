@@ -1383,9 +1383,9 @@ type Server struct {
 
 	remote2pair *Mutexmap[string, *rwPair]
 
-	// autoCliDialMut serializes auto-client dials per destination.
-	autoCliDialMut sync.Map
-	pair2remote    *Mutexmap[*rwPair, string]
+	// autoCliDialGate serializes auto-client dials per destination.
+	autoCliDialGate sync.Map // destination -> chan struct{} with capacity 1
+	pair2remote     *Mutexmap[*rwPair, string]
 
 	// let fast orphan circuits find their slow/lazy created rwPair
 	cktWantsPair *Mutexmap[string, *Circuit]
@@ -2409,10 +2409,22 @@ func (s *Server) SendOneWayMessage(ctx context.Context, msg *Message, errWriteDu
 		// routes overwrote each other, reordering a circuit's
 		// messages (CR-D-42). After waiting, use any connection
 		// the other dialer made.
-		dialMutAny, _ := s.autoCliDialMut.LoadOrStore(dest, &sync.Mutex{})
-		dialMut := dialMutAny.(*sync.Mutex)
-		dialMut.Lock()
-		defer dialMut.Unlock()
+		gateAny, _ := s.autoCliDialGate.LoadOrStore(dest, make(chan struct{}, 1))
+		gate := gateAny.(chan struct{})
+		var cancelled <-chan struct{}
+		if ctx != nil {
+			cancelled = ctx.Done()
+		}
+		// The owner can block on network I/O. Let the other dialers
+		// wait on a channel so cancellation and Simnet time can advance.
+		select {
+		case gate <- struct{}{}:
+			defer func() { <-gate }()
+		case <-cancelled:
+			return false, nil, ctx.Err()
+		case <-s.halt.ReqStop.Chan:
+			return false, nil, ErrShutdown()
+		}
 		err, ch = sendOneWayMessage(s, ctx, msg, errWriteDur)
 		if err != ErrNetConnectionNotFound {
 			return

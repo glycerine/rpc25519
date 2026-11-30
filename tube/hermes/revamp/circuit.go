@@ -161,6 +161,9 @@ func sendFragment(c *rpc.Circuit, op int, token string, payload []byte) error {
 }
 
 func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if addr == "" || p.ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
@@ -181,9 +184,18 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 	p.links[id] = l
 	p.mu.Unlock()
 
-	// Wait for the peer identity before sending any application fragments.
-	l.ckt, _, _, _, l.err = p.local.PreferExtantRemotePeerGetCircuit(ctx, "hermes", "", nil,
-		servicePrefix+id, "1", addr, circuitTimeout, nil, true)
+	// Register the outbound circuit with the connection's send loop. When
+	// Tube closes an auto-client, that loop retires its circuits as well.
+	wait := circuitTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline))
+	}
+	if wait <= 0 {
+		l.err = context.DeadlineExceeded
+	} else {
+		l.ckt, _, _, _, l.err = p.local.PeerAPI.StartRemotePeerAndGetCircuit(p.local, "hermes", "", nil,
+			servicePrefix+id, "1", addr, wait, true, nil, true)
+	}
 	if l.err != nil {
 		p.forget(id, l)
 	} else {
@@ -237,6 +249,7 @@ func (p *circuitPeer) Send(ctx context.Context, addr string, m Message) error {
 		return err
 	}
 	if err = sendFragment(l.ckt, deliverOp, "", b); err != nil {
+		p.forget(m.To, l)
 		l.ckt.Close(err)
 	}
 	return err
@@ -254,6 +267,7 @@ func (p *circuitPeer) request(ctx context.Context, addr, id string, op int, payl
 	l.waiting.Store(token, ch)
 	defer l.waiting.Delete(token)
 	if err := sendFragment(l.ckt, op, token, payload); err != nil {
+		p.forget(id, l)
 		l.ckt.Close(err)
 		return nil, err
 	}
@@ -261,8 +275,15 @@ func (p *circuitPeer) request(ctx context.Context, addr, id string, op int, payl
 	case f := <-ch:
 		return f, nil
 	case <-ctx.Done():
+		// A missing remote circuit can silently discard fragments even if
+		// the underlying link accepts writes. Retry on a fresh circuit.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			p.forget(id, l)
+			l.ckt.Close(ctx.Err())
+		}
 		return nil, ctx.Err()
 	case <-l.ckt.Halt.ReqStop.Chan:
+		p.forget(id, l)
 		return nil, ErrUnavailable
 	case <-p.ctx.Done():
 		return nil, ErrUnavailable

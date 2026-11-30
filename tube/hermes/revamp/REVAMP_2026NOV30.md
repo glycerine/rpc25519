@@ -77,20 +77,22 @@ The correspondence between models and Go is checked through shared transition ru
 
 ## Running the revamp
 
-From `tube/hermes`, set `TLA2TOOLS_JAR` to the absolute path of the TLC jar. The Lean toolchain is pinned in `revamp/proof/lean-toolchain`.
+From `tube/hermes`, run long fault campaigns with the ordinary Go test harness. This example gives each of five clients 1,000 operations in each scenario.
 
 ```sh
-revamp/proof/check.sh
-go test -tags synctest -race ./revamp
-SCEN0=0 SCEN_BATCH=4 HERMES_SIMNET_STEPS=1000 go test -tags synctest -run '^TestSimnetFaultSchedules$' -count=1 -timeout=10m ./revamp
-go test -tags synctest -run '^$' -fuzz '^FuzzSimnetFaultSchedule$' -fuzztime=100x -parallel=4 ./revamp
-SCEN0=0 SCEN_BATCH=4096 go test -run '^TestFaultSchedules$' -count=1 ./revamp
-go test -run '^$' -fuzz '^FuzzFaultSchedule$' -fuzztime=30s ./revamp
+SCEN0=101 SCEN_BATCH=4 HERMES_SIMNET_STEPS=5000 \
+  go test -tags synctest -run '^TestSimnetFaultSchedules$' -count=1 -v -timeout=30m ./revamp
 ```
+
+`SCEN0` selects the first seed, `SCEN_BATCH` counts consecutive scenarios, and `HERMES_SIMNET_STEPS` sets the total client operations per scenario. To replay one scenario, keep its operation count, set `SCEN0` to its seed and use `SCEN_BATCH=1`. The seed fixes the client commands and the fault schedule. Goroutine interleavings can vary between runs.
+
+For the proof checks, set `TLA2TOOLS_JAR` and run `revamp/proof/check.sh`. Run `go test -tags synctest -race ./revamp` for the regression suite. The optional Go fuzz target `FuzzSimnetFaultSchedule` uses 25 client operations for short smoke runs.
 
 Start one `tube.NewRMember(tablespace, cfg)` per replica, call `revamp.Attach(ctx, member, retryInterval)`, then run `Service.Run`. Submit requests with `Service.Do`. Each restart needs a fresh RMember. An uncontended read returns locally. Invalidations, direct O3 acknowledgments and validations are one-way Greenpack fragments on reusable rpc25519 circuits. Forwarded requests and donor snapshots correlate replies on the requesting circuit.
 
-`TestSimnetFaultSchedules` and `FuzzSimnetFaultSchedule` start five Hermes replicas, five clients and five Tube voters inside Go synctest. They seed rpc25519 before cluster creation. The clients submit reads, puts, CAS operations and increments. Simnet drops sends, stalls reads, isolates a Tube voter, and releases backlogs on two Hermes hosts in staggered order. The harness replaces one member and retries timed-out calls and intentionally discarded update replies with their original IDs. Each batch must drain within 60 virtual seconds. After recovery, every replica serves a final read for each key. Porcupine checks the client history including those reads. Set `SCEN0`, `SCEN_BATCH=1` and the original `HERMES_SIMNET_STEPS` to replay a seeded workload. Failures report the seed, schedule and operations. Go fuzz failures also record the corpus input.
+`Service.Run` owns the membership upcalls. Client calls, incoming circuit readers and the retry timer can run concurrently. They take `Replica.mu` to apply one local transition at a time. The rpc25519 transport also has a send loop for each connection. When two callers discover the same missing route, a per-destination channel lets one dial and publish it. The waiting caller rechecks the route. A send on an established circuit bypasses this gate.
+
+The custom harness seeds rpc25519 before cluster creation and starts five Hermes replicas, five clients and five Tube voters inside Go synctest. The clients submit reads, puts, CAS operations and increments. Simnet drops sends, stalls reads, isolates a Tube voter, and releases backlogs on two Hermes hosts in staggered order. The harness replaces one member and retries timed-out calls and intentionally discarded update replies with their original IDs. Each batch must drain within 60 virtual seconds. After recovery, clients issue a final read for every key through every replica. Porcupine checks the client history including those reads. Failures report the seed, schedule and operations.
 
 `TestTubeMembershipAndActivation` blocks the coordinator’s input in Simnet and checks that a follower sees the new value while the origin still holds an invalid copy. It also covers czar loss and Raft leader failover. The untagged `TestFaultSchedules` and `FuzzFaultSchedule` drive the replica handlers in memory. They exercise individual duplicated, dropped and reordered packets, including stale grants and old-view ACKs.
 
@@ -110,4 +112,4 @@ TLC 2026.09.29.022038 completed exhaustive breadth-first and temporal checks for
 
 Four deliberately broken runs produced counterexamples. Accepting an untagged grant violated fencing, disabling retransmission violated liveness, and both self-only certification and cross-view ACK reuse violated the client-history invariant.
 
-The original 4,096 seeded schedules and 4,892 Go fuzz cases exercised the in-memory replica scheduler. Only the membership side of the original integration test used Simnet. Those figures measure handler coverage under scheduled faults.
+The original 4,096 seeded schedules and 4,892 Go fuzz cases exercised the in-memory replica scheduler. Only the membership side of the original integration test used Simnet. Those figures count in-memory runs.
