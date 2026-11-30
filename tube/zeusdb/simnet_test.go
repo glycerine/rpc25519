@@ -4,6 +4,7 @@ package zeusdb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -330,7 +331,8 @@ func runSchedule(t *testing.T, seed int64, steps int) {
 				}
 				dest := rng.Intn(n)
 				peer := peers[dest]
-				fmt.Fprintf(&log, "client=%d dest=%d program=%v\n", i, dest, tx)
+				program, _ := json.Marshal(tx)
+				fmt.Fprintf(&log, "client=%d dest=%d program=%s\n", i, dest, program)
 				go func() { out <- run(peer, tx, i) }()
 			}
 			time.Sleep(hold)
@@ -345,6 +347,8 @@ func runSchedule(t *testing.T, seed int64, steps int) {
 			for range count {
 				op := <-out
 				history = append(history, op)
+				response, _ := json.Marshal(op.Output.(observedResult).res)
+				fmt.Fprintf(&log, "client=%d call=%d return=%d response=%s err=%v\n", op.ClientId, op.Call, op.Return, response, op.Output.(observedResult).err)
 				if errors.Is(op.Output.(observedResult).err, context.DeadlineExceeded) {
 					logPeers(t, peers)
 					t.Fatal("timed out after network repair", op)

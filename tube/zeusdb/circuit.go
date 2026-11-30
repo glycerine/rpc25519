@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"errors"
+	"net/url"
+
 	"sync"
 	"time"
 
@@ -35,6 +37,7 @@ type circuitPeer struct {
 type peerLink struct {
 	ready   chan struct{} // closed once the dial has either installed ckt or failed
 	ckt     *rpc.Circuit
+	client  *rpc.Client
 	err     error
 	waiting sync.Map // request token -> chan *rpc.Fragment
 }
@@ -133,18 +136,7 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 	p.links[id] = l
 	p.mu.Unlock()
 
-	// Register the outbound circuit with the connection's send loop. When
-	// Tube closes an auto-client, that loop retires its circuits as well.
-	wait := circuitTimeout
-	if deadline, ok := ctx.Deadline(); ok {
-		wait = min(wait, time.Until(deadline))
-	}
-	if wait <= 0 {
-		l.err = context.DeadlineExceeded
-	} else {
-		l.ckt, _, _, _, l.err = p.local.PeerAPI.StartRemotePeerAndGetCircuit(p.local, "zeusdb", "", nil,
-			servicePrefix+id, "", addr, wait, true, nil, true)
-	}
+	l.ckt, l.client, l.err = p.dial(ctx, id, addr)
 	if l.err != nil {
 		p.forget(id, l)
 	} else {
@@ -152,6 +144,46 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 	}
 	close(l.ready)
 	return l, l.err
+}
+
+// Each outgoing circuit owns its physical client. Losing bytes on a
+// stream can leave even new circuit handshakes unreadable. Closing this
+// client then opens a fresh stream without disturbing Tube's circuits.
+func (p *circuitPeer) dial(ctx context.Context, id, addr string) (*rpc.Circuit, *rpc.Client, error) {
+	endpoint, err := url.Parse(addr)
+	if err != nil || endpoint.Host == "" {
+		return nil, nil, ErrUnavailable
+	}
+	node := p.svc.member.TubeClient()
+	cfg := *node.Srv.GetConfig()
+	cfg.BaseServerName = p.local.BaseServerName
+	cfg.BaseServerAddr = node.Srv.LocalNetAddr().String()
+	cfg.ClientDialToHostPort = endpoint.Host
+	cfg.ConnectTimeout = circuitTimeout
+	cli, err := rpc.NewClient("zeusdb-"+rpc.NewCallID("peer"), &cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = cli.StartWithCtx(ctx); err != nil {
+		cli.Close()
+		return nil, nil, err
+	}
+	name := servicePrefix + p.svc.id
+	if err = cli.PeerAPI.RegisterPeerServiceFunc(name, p.serve); err != nil {
+		cli.Close()
+		return nil, nil, err
+	}
+	local, err := cli.PeerAPI.StartLocalPeer(p.ctx, name, "", nil, p.local.PeerName, true)
+	if err != nil {
+		cli.Close()
+		return nil, nil, err
+	}
+	c, _, _, _, err := cli.PeerAPI.PreferExtantRemotePeerGetCircuit(ctx, local, "zeusdb", "", nil, servicePrefix+id, "", addr, circuitTimeout, nil, true)
+	if err != nil {
+		cli.Close()
+		return nil, nil, err
+	}
+	return c, cli, nil
 }
 
 func (p *circuitPeer) forget(id string, l *peerLink) {
@@ -165,6 +197,7 @@ func (p *circuitPeer) forget(id string, l *peerLink) {
 func (p *circuitPeer) readReplies(id string, l *peerLink) {
 	c := l.ckt
 	defer p.forget(id, l)
+	defer l.client.Close()
 	defer c.Close(nil)
 	for {
 		select {

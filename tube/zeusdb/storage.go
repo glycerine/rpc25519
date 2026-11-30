@@ -195,7 +195,8 @@ func (d *replicaStore) accept(s Slot) error {
 }
 func (d *replicaStore) validate(origin string, lo, hi uint64) error {
 	return d.db.Update(func(tx *yogadb.WriteTx) error {
-		for i := lo + 1; i <= hi; i++ {
+		for i := lo; i < hi; {
+			i++
 			if err := tx.Delete(slotKey(origin, i)); err != nil {
 				return err
 			}

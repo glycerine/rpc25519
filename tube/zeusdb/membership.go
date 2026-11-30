@@ -166,7 +166,8 @@ func recoverCut(base map[string]*Value, witnesses []Snapshot) (map[string]*Value
 		}
 	}
 	for _, o := range slices.Sorted(maps.Keys(maxSeq)) {
-		for seq := first.Seen[o] + 1; seq <= maxSeq[o]; seq++ {
+		for seq := first.Seen[o]; seq < maxSeq[o]; {
+			seq++
 			slot, ok := tail[tag{o, seq}]
 			if !ok {
 				return nil, errors.New("missing durable ZeusDB replay slot")

@@ -22,6 +22,7 @@ import Liveness
 LEAN
 lean -DwarningAsError=true "$work/Audit.lean" | tee "$work/axioms"
 if grep -q sorryAx "$work/axioms"; then exit 1; fi
+ZEUSDB_PIPE_TRACE="$work/pipeline.ndjson" go test -count=1 -run '^TestPipelineTrace$' ..
 cd "$work"
 tlc() {
   timeout 15m java -Xmx2g -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 3 \
@@ -29,6 +30,7 @@ tlc() {
 }
 tlc Ownership Ownership
 tlc Data Data
+tlc Trace Trace
 tlc Progress Progress
 tlc Pipeline Progress
 tlc Recovery Recovery
@@ -53,3 +55,18 @@ mutant DropPending Partition 'Invariant AppliedSurvives is violated'
 mutant Early Data 'Invariant Snapshot is violated'
 mutant Obsolete Data 'Invariant Snapshot is violated'
 mutant Drain Progress 'Temporal propert(y|ies).*violated'
+
+
+# A trace with a prematurely readable follower must fail the concrete replay.
+python3 - <<'PYTRACE'
+import json
+from pathlib import Path
+path = Path("pipeline.ndjson")
+rows = [json.loads(line) for line in path.read_text().splitlines()]
+row = next(row for row in rows if row["Event"] == "inv-val")
+assert row["Replicas"][1]["Ready"] == [True, False]
+row["Replicas"][1]["Ready"][1] = True
+path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+PYTRACE
+cp Trace.cfg BrokenTrace.cfg
+mutant BrokenTrace Trace 'Temporal property TraceMatched was violated'

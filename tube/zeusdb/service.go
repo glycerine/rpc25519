@@ -3,8 +3,6 @@ package zeusdb
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -190,9 +188,6 @@ func (s *Service) Run(ctx context.Context) error {
 					err := s.transport.rpc(ctx, id, addr, exchangeOp, pkt, &reply)
 					_ = s.onLoop(ctx, func() {
 						delete(busy, id)
-						if os.Getenv("ZEUSDB_DEBUG_LINK") != "" && err != nil {
-							fmt.Printf("exchange %s -> %s marker=%d t=%v err=%v\n", s.id, id, pkt.Directive, time.Now(), err)
-						}
 						if err == nil && s.leased() && reply.From == id {
 							s.m.receive(reply)
 						}

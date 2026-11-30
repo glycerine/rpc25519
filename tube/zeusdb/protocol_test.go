@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/glycerine/rpc25519/tube"
+	"github.com/glycerine/yogadb"
 )
 
 func word(s string) *Value { return &Value{[]byte(s), 7} }
@@ -254,5 +255,59 @@ func TestRecheckLeaseAndCopyInput(t *testing.T) {
 	s := &Service{events: make(chan func()), done: make(chan struct{})}
 	if _, err := s.Transact(ctx, Transaction{txGet("x")}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestFailedDurableInstallCannotAck(t *testing.T) {
+	d, err := openStore("b", t.TempDir(), "cluster", "table", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.close()
+	cp := Checkpoint{testRoster("a", "b"), map[string]*Value{"x": word("old")}}
+	if err := d.install("b", cp); err != nil {
+		t.Fatal(err)
+	}
+	b := newMachine("b", cp, d, func() bool { return true })
+	// The first Put succeeds inside WriteTx. The second exceeds YogaDB's
+	// supported key size, so the transaction must roll back both data and slot.
+	s := Slot{"a", 1, 0, []Change{{"x", word("partial")}, {string(make([]byte, yogadb.MaxKeySize+1)), word("invalid")}}}
+	b.receive(Packet{View: cp.Roster.View, From: "a", To: "b", Slots: []Slot{s}})
+	if b.err == nil || b.seen["a"] != 0 || !equal(b.keys["x"], word("old")) {
+		t.Fatalf("failed write accepted: error=%v seen=%v", b.err, b.seen)
+	}
+	snap, err := d.snapshot()
+	if err != nil || snap.Seen["a"] != 0 || len(snap.Pending) != 0 || !equal(snap.Keys["x"], word("old")) {
+		t.Fatalf("partial disk state %+v %v", snap, err)
+	}
+}
+
+func TestIndependentPipelinesAndLateGrant(t *testing.T) {
+	ms := cluster("a", "b", "c")
+	a, b := ms[0], ms[1]
+	complete(t, ms, submit(t, b, Transaction{txPut("y", "initial")}))
+	for range 12 {
+		drive(ms)
+	}
+	old := a.packet(b.id)
+	if !a.owns("a", []string{"x"}) || !b.owns("b", []string{"y"}) {
+		t.Fatal("setup lost independent ownership")
+	}
+	left := submit(t, a, Transaction{txPut("x", "left")})
+	right := submit(t, b, Transaction{txPut("y", "right")})
+	if len(a.slots) != 1 || len(b.slots) != 1 || len(a.requests) != 0 {
+		t.Fatal("disjoint owners did not issue concurrently")
+	}
+	complete(t, ms, left)
+	complete(t, ms, right)
+	complete(t, ms, submit(t, ms[2], Transaction{txPut("x", "both"), txPut("y", "both")}))
+	for range 12 {
+		drive(ms)
+	}
+	b.receive(old)
+	for _, m := range ms {
+		if !m.owns("c", []string{"x", "y"}) || m.mark%phases != released {
+			t.Fatal("late grant reopened prior owner")
+		}
 	}
 }

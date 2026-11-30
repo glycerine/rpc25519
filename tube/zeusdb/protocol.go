@@ -3,12 +3,29 @@ package zeusdb
 import (
 	"errors"
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/glycerine/rpc25519/tube"
 )
 
 const window = 8
+
+// Each ownership generation has three ordered directives. Freeze drains
+// the old owners, grant reserves the requester, release reopens admission.
+const (
+	released uint64 = iota
+	frozen
+	granted
+	phases
+)
+
+func generation(mark uint64) uint64 {
+	if mark%phases == granted {
+		return mark/phases + 1
+	}
+	return mark / phases
+}
 
 var ErrUnavailable = errors.New("ZeusDB has no active leased view")
 var ErrOutcomeUnknown = errors.New("ZeusDB transaction outcome unknown")
@@ -88,8 +105,14 @@ type machine struct {
 
 func newMachine(id string, cp Checkpoint, disk *replicaStore, leased func() bool) *machine {
 	ids := slices.Sorted(maps.Keys(cp.Roster.Members))
-	return &machine{id: id, driver: ids[0], roster: cp.Roster, ids: ids, keys: maps.Clone(cp.Keys), disk: disk, leased: leased,
-		stamp: map[string]position{}, owners: map[string]string{}, seen: map[string]uint64{}, val: map[string]uint64{}, journal: map[string]map[uint64]Slot{}, peers: map[string]Packet{}, completed: map[string]uint64{}}
+	m := &machine{
+		id: id, driver: ids[0], roster: cp.Roster, ids: ids, disk: disk, leased: leased,
+		keys: make(map[string]*Value, len(cp.Keys)), stamp: make(map[string]position),
+		owners: make(map[string]string), seen: make(map[string]uint64), val: make(map[string]uint64),
+		journal: make(map[string]map[uint64]Slot), peers: make(map[string]Packet), completed: make(map[string]uint64),
+	}
+	maps.Copy(m.keys, cp.Keys)
+	return m
 }
 func (m *machine) owns(id string, keys []string) bool {
 	for _, k := range keys {
@@ -153,7 +176,8 @@ func (m *machine) validate(origin string, hi uint64) bool {
 			return false
 		}
 	}
-	for seq := lo + 1; seq <= hi; seq++ {
+	for seq := lo; seq < hi; {
+		seq++
 		for _, change := range m.journal[origin][seq].Patch {
 			key := change.Key
 			if m.stamp[key] == (position{origin, seq}) {
@@ -171,12 +195,17 @@ func (m *machine) issue(c *call) {
 		m.answer(c, res)
 		return
 	}
-	s := Slot{Origin: m.id, Seq: m.seen[m.id] + 1, Generation: (m.mark + 1) / 3}
+	if m.seen[m.id] == math.MaxUint64 {
+		m.err = errors.New("ZeusDB origin sequence exhausted")
+		c.result <- callResult{err: m.err}
+		return
+	}
+	s := Slot{Origin: m.id, Seq: m.seen[m.id] + 1, Generation: generation(m.mark)}
 	for _, k := range c.keys {
 		s.Patch = append(s.Patch, Change{k, patch[k]})
 	}
 	if !m.install(s) {
-		c.result <- callResult{err: m.err}
+		c.result <- callResult{err: errors.Join(ErrOutcomeUnknown, m.err)}
 		return
 	}
 	m.slots = append(m.slots, outstanding{s, c, res})
@@ -193,7 +222,7 @@ func (m *machine) remember(t Ticket) {
 	m.requests = append(m.requests, t)
 }
 func (m *machine) reached() uint64 {
-	if m.mark%3 == 1 && len(m.slots) > 0 {
+	if m.mark%phases == frozen && len(m.slots) > 0 {
 		return m.mark - 1
 	}
 	return m.mark
@@ -202,8 +231,8 @@ func (m *machine) handoff(step uint64, t Ticket) {
 	if step != m.mark+1 || t.Seq == 0 || m.roster.Members[t.Origin] == "" {
 		return
 	}
-	if step%3 == 2 {
-		if m.mark%3 != 1 || len(m.slots) != 0 {
+	if step%phases == granted {
+		if m.mark%phases != frozen || len(m.slots) != 0 {
 			return
 		}
 		if t.Origin == m.id && (len(m.queue) == 0 || m.queue[0].ticket != t.Seq || !slices.Equal(m.queue[0].keys, t.Keys)) {
@@ -214,7 +243,7 @@ func (m *machine) handoff(step uint64, t Ticket) {
 		}
 	}
 	m.mark = step
-	if step%3 == 2 && t.Origin == m.id {
+	if step%phases == granted && t.Origin == m.id {
 		c := m.queue[0]
 		m.queue = slices.Delete(m.queue, 0, 1)
 		m.issue(c)
@@ -230,7 +259,7 @@ func (m *machine) advanceDirectory() {
 			return
 		}
 	}
-	if m.directive%3 == 0 {
+	if m.directive%phases == released {
 		if m.grant.Seq != 0 {
 			m.completed[m.grant.Origin] = m.grant.Seq
 			m.requests = slices.Delete(m.requests, 0, 1)
@@ -240,6 +269,10 @@ func (m *machine) advanceDirectory() {
 			return
 		}
 		m.grant = m.requests[0]
+	}
+	if m.directive == math.MaxUint64 {
+		m.err = errors.New("ZeusDB ownership generation exhausted")
+		return
 	}
 	m.directive++
 	m.handoff(m.directive, m.grant)
@@ -279,7 +312,15 @@ func (m *machine) progress() {
 		if c.ticket != 0 {
 			break
 		}
-		if m.mark%3 != 0 || !(c.readOnly && m.readable(c.keys) || !c.readOnly && len(m.slots) < window && m.owns(m.id, c.keys)) {
+		canRun := m.readable(c.keys)
+		if !c.readOnly {
+			canRun = len(m.slots) < window && m.owns(m.id, c.keys)
+		}
+		if m.mark%phases != released || !canRun {
+			if m.nextTicket == math.MaxUint64 {
+				m.err = errors.New("ZeusDB ownership ticket sequence exhausted")
+				return
+			}
 			m.nextTicket++
 			c.ticket = m.nextTicket
 			break
@@ -330,7 +371,7 @@ func (m *machine) receive(p Packet) {
 		m.remember(p.Request)
 	}
 	for _, s := range p.Slots {
-		if s.Origin != p.From || s.Seq != m.seen[p.From]+1 || s.Generation != (m.mark+1)/3 {
+		if s.Origin != p.From || s.Seq != m.seen[p.From]+1 || s.Generation != generation(m.mark) {
 			continue
 		}
 		valid := len(s.Patch) > 0
