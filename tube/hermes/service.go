@@ -49,22 +49,31 @@ func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service
 	if _, exists := attachedMembers.LoadOrStore(m, struct{}{}); exists {
 		return nil, errors.New("a Hermes replica already owns this Tube incarnation")
 	}
+	path, err := dataPath(m)
+	if err == nil {
+		err = r.openStore(path, m.Cfg.ClusterID, m.TableSpace, m.Cfg.NoDisk)
+	}
+	if err != nil {
+		attachedMembers.Delete(m)
+		return nil, err
+	}
 	s := &Service{replica: r, member: m, store: newTubeStore(m), period: retry}
 	tr, err := startCircuitPeer(s)
 	if err != nil {
+		r.stop()
 		attachedMembers.Delete(m)
 		return nil, err
 	}
 	s.transport = tr
 	go func() {
 		<-m.Czar.Halt.Done.Chan
+		r.stop()
 		attachedMembers.Delete(m)
 	}()
 	return s, nil
 }
 
-// Run owns both RMember upcall channels. Storage and network stalls cannot
-// prevent the membership consumer from sealing the old view.
+// Run owns both RMember upcall channels and closes the local store on exit.
 func (s *Service) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -79,7 +88,7 @@ func (s *Service) Run(ctx context.Context) error {
 	s.out = make(map[string]*peerQueue)
 	s.outMu.Unlock()
 	defer func() {
-		s.replica.expire()
+		s.replica.stop()
 		cancel()
 		s.transport.close()
 		wg.Wait()
@@ -114,6 +123,8 @@ func (s *Service) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-s.replica.failed:
+			return s.replica.storeErr
 		case <-s.member.Czar.Halt.ReqStop.Chan:
 			return ErrUnavailable
 		case grant := <-s.member.OperatingLeaseRenewCh:
@@ -220,6 +231,8 @@ func (s *Service) Do(ctx context.Context, q Request) (Result, error) {
 		select {
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
+		case <-s.replica.failed:
+			return Result{}, s.replica.storeErr
 		case <-wake: // recheck a locally validated receipt or read
 		case <-tick.C:
 			v := s.replica.target()

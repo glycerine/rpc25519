@@ -176,7 +176,7 @@ func (s *tubeStore) Publish(ctx context.Context, version int64, cp Checkpoint) e
 func (r *Replica) snapshot(source tube.RMVersionTuple) SnapshotReply {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.observed == nil || !r.observed.View.VersionGT(&source) {
+	if r.stopped || r.storeErr != nil || r.observed == nil || !r.observed.View.VersionGT(&source) {
 		return SnapshotReply{}
 	}
 	if r.data == nil || r.data.View.VersionLT(&source) {
@@ -185,11 +185,48 @@ func (r *Replica) snapshot(source tube.RMVersionTuple) SnapshotReply {
 	if !r.data.View.VersionEqual(&source) {
 		return SnapshotReply{}
 	}
+	return r.acceptedSnapshot()
+}
+
+// Caller holds r.mu and has established that the source is sealed.
+func (r *Replica) acceptedSnapshot() SnapshotReply {
 	keys := make(map[string][]LogEntry, len(r.cells))
 	for k, c := range r.cells {
 		keys[k] = cloneLog(c.log)
 	}
 	return SnapshotReply{Available: true, Keys: keys}
+}
+
+// The exclusive store preserves what earlier local incarnations could have
+// acknowledged. A fresh process never serves under the previous owner's lease.
+func (r *Replica) diskWitness(source Roster) SnapshotReply {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.disk == nil || r.stopped || r.storeErr != nil || r.observed == nil || !r.observed.View.VersionGT(&source.View) {
+		return SnapshotReply{}
+	}
+	v := r.disk.view
+	if v.Owner != "" {
+		cmp := v.Roster.View.VersionCompare(&source.View)
+		if cmp > 0 {
+			return SnapshotReply{}
+		}
+		if cmp == 0 {
+			if sameMembers(v.Roster, source) {
+				return r.acceptedSnapshot()
+			}
+			return SnapshotReply{}
+		}
+		if source.Members[v.Owner] != "" {
+			return SnapshotReply{Available: true, Uninstalled: true}
+		}
+	}
+	for _, id := range v.Joined {
+		if source.Members[id] != "" {
+			return SnapshotReply{Available: true, Uninstalled: true}
+		}
+	}
+	return SnapshotReply{}
 }
 
 type snapshotFunc func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error)
@@ -198,16 +235,20 @@ type snapshotFunc func(context.Context, string, string, tube.RMVersionTuple) (Sn
 // held only to capture the target or install a completed immutable manifest.
 func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snapshotFunc) error {
 	r.mu.Lock()
-	if r.observed == nil || r.observed.Members[r.id] == "" ||
+	if r.stopped || r.storeErr != nil || r.observed == nil || r.observed.Members[r.id] == "" ||
 		r.data != nil && r.observed.View.VersionEqual(&r.data.View) {
 		r.mu.Unlock()
 		return nil
 	}
 	target := *r.observed
+	hasInstalledDisk := r.disk != nil && r.disk.view.Owner != ""
 	r.mu.Unlock()
 	source, ver, err := store.Load(ctx)
 	if err != nil {
 		return err
+	}
+	if ver == 0 && hasInstalledDisk {
+		return errors.New("Tube activation record missing for an existing Hermes database")
 	}
 	if ver > 0 {
 		switch target.View.VersionCompare(&source.Roster.View) {
@@ -226,9 +267,11 @@ func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snap
 		if r.now().Before(target.View.CzarLeaseUntilTm.Add(r.drift)) {
 			return nil
 		}
-		found := false
+		snap := r.diskWitness(source.Roster)
 		for _, id := range memberIDs(source.Roster) {
-			var snap SnapshotReply
+			if snap.Available {
+				break
+			}
 			if id == r.id {
 				snap = r.snapshot(source.Roster.View)
 			} else {
@@ -240,21 +283,17 @@ func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snap
 				snap, err = fetch(trial, id, addr, source.Roster.View)
 				cancel()
 				if err != nil {
+					snap = SnapshotReply{}
 					continue
 				}
 			}
-			if !snap.Available {
-				continue
-			}
-			next.Keys = snap.Keys
-			if snap.Uninstalled {
-				next.Keys = source.Keys
-			}
-			found = true
-			break
 		}
-		if !found {
+		if !snap.Available {
 			return errors.New("waiting for a sealed donor from the last activated view")
+		}
+		next.Keys = snap.Keys
+		if snap.Uninstalled {
+			next.Keys = source.Keys
 		}
 	}
 	if err := store.Publish(ctx, ver, next); err != nil {
@@ -280,10 +319,4 @@ func (r *Replica) target() Roster {
 		return Roster{}
 	}
 	return *r.observed // immutable once published
-}
-
-func (r *Replica) expire() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.granted.Until = time.Time{}
 }

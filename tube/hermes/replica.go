@@ -204,13 +204,17 @@ type Replica struct {
 	data     *Roster
 	granted  tube.OperatingLeaseRenewal
 	cells    map[string]*cell
+	disk     *replicaStore
+	failed   chan struct{}
+	storeErr error
+	stopped  bool
 }
 
 func NewReplica(incarnation string, drift time.Duration, now func() time.Time) (*Replica, error) {
 	if incarnation == "" || drift < 0 || now == nil {
 		return nil, errors.New("invalid replica identity, drift or clock")
 	}
-	return &Replica{wake: make(chan struct{}), id: incarnation, drift: drift, now: now}, nil
+	return &Replica{wake: make(chan struct{}), failed: make(chan struct{}), id: incarnation, drift: drift, now: now}, nil
 }
 
 func copyRoster(v Roster) Roster {
@@ -244,7 +248,7 @@ func (r *Replica) Renew(g tube.OperatingLeaseRenewal) {
 }
 
 func (r *Replica) open() bool {
-	return r.data != nil && r.observed != nil && r.data.View.VersionEqual(&r.observed.View) &&
+	return !r.stopped && r.storeErr == nil && r.data != nil && r.observed != nil && r.data.View.VersionEqual(&r.observed.View) &&
 		r.granted.Vers.VersionEqual(&r.data.View) && r.now().Before(r.granted.Until.Add(-r.drift))
 }
 
@@ -254,7 +258,7 @@ func (r *Replica) install(cp Checkpoint) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	v := cp.Roster
-	if r.observed == nil || !v.View.VersionEqual(&r.observed.View) || !sameMembers(v, *r.observed) ||
+	if r.stopped || r.storeErr != nil || r.observed == nil || !v.View.VersionEqual(&r.observed.View) || !sameMembers(v, *r.observed) ||
 		v.Members[r.id] == "" || r.data != nil && !v.View.VersionGT(&r.data.View) {
 		return false
 	}
@@ -264,8 +268,14 @@ func (r *Replica) install(cp Checkpoint) bool {
 		r.load(c, log)
 		cells[key] = c
 	}
-	r.cells = cells
 	v = copyRoster(v)
+	if r.disk != nil {
+		if err := r.disk.install(r.id, v, r.cells, cells); err != nil {
+			r.failStore(err)
+			return false
+		}
+	}
+	r.cells = cells
 	r.data = &v
 	r.notify()
 	return true
@@ -300,6 +310,9 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.storeErr != nil {
+		return Result{}, false, r.storeErr
+	}
 	if !r.open() {
 		return Result{}, false, ErrUnavailable
 	}
@@ -314,6 +327,17 @@ func (r *Replica) Try(q Request) (Result, bool, error) {
 	if q.Kind == Read {
 		if c.valid {
 			got := Result{Before: c.value}
+			if r.disk != nil {
+				value, err := r.disk.read(q.Key, c.value)
+				if err != nil {
+					r.failStore(err)
+					return Result{}, false, r.storeErr
+				}
+				if !r.open() {
+					return Result{}, false, ErrUnavailable
+				}
+				got.Before = value
+			}
 			c.answers[q.ID] = got
 			return got.clone(), true, nil
 		}
@@ -392,11 +416,18 @@ func (r *Replica) drive(c *cell, key string) []Message {
 			}
 			entry.Hlc = r.clock.ReceiveMessageWithHLC(observed)
 		}
+		prevLen := len(c.log)
 		c.log = append(slices.Clip(c.log), entry)
 		c.value, c.receipts[chosen.ID] = entry.apply(c.value, swapped)
+		if !r.persist(key, prevLen, prevLen, c) {
+			return nil
+		}
 		c.tag = Tag{c.tag.Round + 1, r.id}
 		c.installVotes(c.tag, r.id)
 		c.valid = false
+		if !r.open() {
+			return nil
+		}
 	}
 	if len(c.acks) == len(r.data.Members) {
 		c.valid = true
@@ -448,10 +479,17 @@ func (r *Replica) receive(c *cell, m Message) []Message {
 			if m.Tag.Round == 0 || r.data.Members[m.Tag.Origin] == "" || len(m.Log) == 0 {
 				return nil
 			}
+			old := c.log
 			r.load(c, m.Log)
+			if r.disk != nil && !r.persist(m.Key, len(old), sharedHistory(old, c.log), c) {
+				return nil
+			}
 			c.tag = m.Tag
 			c.valid = false
 			c.installVotes(c.tag, r.id)
+			if !r.open() {
+				return nil
+			}
 		}
 		if c.tag == m.Tag {
 			// Every INV sender already accepted this candidate. Forward
