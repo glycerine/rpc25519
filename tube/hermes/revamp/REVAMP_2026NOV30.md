@@ -114,6 +114,6 @@ Four deliberately broken runs produced counterexamples. Accepting an untagged gr
 
 The original 4,096 seeded schedules and 4,892 Go fuzz cases exercised the in-memory replica scheduler. Only the membership side of the original integration test used Simnet. Those figures count in-memory runs.
 
-With the circuit transport, the custom Simnet harness passed seeds 1–100 at 25 client operations each and seeds 0–31 at 1,000 each. Porcupine accepted every per-key history, including the recovery reads. The race-enabled revamp suite passed, and the circuit integration test passed 20 repetitions. The supplemental Go fuzz smoke run passed 150 cases.
+With the circuit transport, the custom Simnet harness passed seeds 1–100 at 25 client operations each, seeds 0–31 at 1,000 each, and seeds 101–104 at 5,000 each. Porcupine accepted the histories for all 54,500 workload operations and the 5,440 final reads across replicas. The race-enabled revamp suite passed, and the circuit integration test passed 20 repetitions. The supplemental Go fuzz smoke run passed 150 cases.
 
 Simnet exposed two startup and recovery defects. A joining RMember could enter follower mode before it discovered that the czar lease had expired. It now accepts the roster before entering that state. Concurrent circuit setup also exposed a network-held dial mutex that could stall virtual time. rpc25519 serializes dials to a missing destination with a cancellable channel. The existing-route path bypasses it.
