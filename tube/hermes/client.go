@@ -21,16 +21,24 @@ func clientItem(v *Value) dbclient.Item {
 	return dbclient.Item{Record: &dbclient.Record{Key: v.Key, Val: v.Value, Hlc: v.Hlc, Vtyp: v.Vtyp}}
 }
 
+func randomID() (uint64, error) {
+	var id [8]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(id[:]), nil
+}
+
 func (s *Service) clientRequest(ctx context.Context, q dbclient.Request) (dbclient.Reply, error) {
 	if q.Scan != nil {
 		return s.replica.scan(*q.Scan)
 	}
 	op := q.Ops[0]
-	var id [8]byte
-	if _, err := rand.Read(id[:]); err != nil {
+	id, err := randomID()
+	if err != nil {
 		return dbclient.Reply{}, err
 	}
-	req := Request{Key: op.Key, ID: binary.BigEndian.Uint64(id[:]), Write: clientValue(op.Value), Expect: clientValue(op.Expect)}
+	req := Request{Key: op.Key, ID: id, Write: clientValue(op.Value), Expect: clientValue(op.Expect)}
 	switch op.Kind {
 	case "get":
 		req.Kind = Read

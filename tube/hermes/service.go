@@ -89,6 +89,10 @@ func (s *Service) Run(ctx context.Context) error {
 	s.out = make(map[string]*peerQueue)
 	s.outMu.Unlock()
 	defer func() {
+		// This incarnation cannot serve again, and no update commits without
+		// every roster member's ACK. Give up the seat now instead of blocking
+		// the others until the czar notices a member that no longer answers.
+		s.member.Czar.Halt.RequestStop()
 		s.replica.stop()
 		cancel()
 		s.transport.close()
@@ -136,7 +140,9 @@ func (s *Service) Run(ctx context.Context) error {
 		case update := <-s.member.UpcallMembershipChangeCh:
 			v, err := roster(update)
 			if err != nil {
-				return err
+				// Fail closed without leaving: a grant for a view this
+				// replica has not adopted cannot open it.
+				continue
 			}
 			s.replica.Observe(v)
 		}
@@ -225,6 +231,10 @@ func (s *Service) CAShlc(ctx context.Context, key string, id uint64, expect, wri
 // Do pins automatic update retries to the revision selected on admission.
 // ErrOutcomeUnknown or a timeout may follow a successful mutation. Starting
 // another unpinned call after such an error can perform the mutation again.
+//
+// A read's ID is not used: each call to Do is one read invocation and gets
+// its own handle, so it can never collect a reply that a replica parked for
+// an earlier read of the same key.
 func (s *Service) Do(ctx context.Context, q Request) (Result, error) {
 	return s.do(ctx, q, nil)
 }
@@ -233,31 +243,54 @@ func (s *Service) do(ctx context.Context, q Request, base *uint64) (Result, erro
 		return Result{}, err
 	}
 	q = q.clone()
+	if q.Kind == Read {
+		id, err := randomID()
+		if err != nil {
+			return Result{}, err
+		}
+		q.ID = id
+	}
 	explicit := base != nil
 	tick := time.NewTicker(s.period)
 	defer tick.Stop()
 	// Only a certified different winner at exactly base+1 proves an attempt
-	// lost. An unpinned caller can then safely start from a fresh revision.
-	finish := func(got Result, done bool, err error) (Result, bool, error) {
+	// lost. An unpinned caller can then safely start from a fresh revision,
+	// and does so at once: the replica that reported the conflict is already
+	// Valid at the next revision and no further wake-up is coming.
+	lost := func(err error) bool {
 		if errors.Is(err, errConflict) && !explicit {
 			base = nil
-			return Result{}, false, nil
+			return true
 		}
-		if errors.Is(err, ErrOutcomeUnknown) || errors.Is(err, errConflict) {
-			return Result{}, true, err
-		}
-		return got, done && err == nil, nil
+		return false
+	}
+	// A defect in the request, a definitive conflict for a pinned caller and
+	// an unknown outcome end the call. Anything else is worth another try.
+	final := func(err error) bool {
+		var bad *requestError
+		return errors.Is(err, errConflict) || errors.Is(err, ErrOutcomeUnknown) || errors.As(err, &bad)
 	}
 	for ctx.Err() == nil {
 		wake := s.replica.changed()
-		if q.Kind != Read && base == nil {
-			if rev, ok := s.replica.revision(q.Key); ok {
-				base = &rev
+		if q.Kind != Read {
+			if err := s.replica.reused(q); err != nil {
+				return Result{}, err
+			}
+			if base == nil {
+				if rev, ok := s.replica.revision(q.Key); ok {
+					base = &rev
+				}
 			}
 		}
 		if q.Kind == Read || base != nil {
-			if got, done, err := finish(s.localTry(q, base)); done {
-				return got, err
+			got, done, err := s.localTry(q, base)
+			switch {
+			case lost(err):
+				continue
+			case final(err):
+				return Result{}, err
+			case err == nil && done:
+				return got, nil
 			}
 		}
 		select {
@@ -268,6 +301,7 @@ func (s *Service) do(ctx context.Context, q Request, base *uint64) (Result, erro
 		case <-wake:
 		case <-tick.C:
 			v := s.replica.target()
+		forward:
 			for _, id := range memberIDs(v) {
 				if id == s.replica.id {
 					continue
@@ -279,8 +313,14 @@ func (s *Service) do(ctx context.Context, q Request, base *uint64) (Result, erro
 					}
 					base = &rev
 				}
-				if got, done, err := finish(s.transport.Call(ctx, v.Routes[id], id, q, base)); done {
-					return got, err
+				got, done, err := s.transport.Call(ctx, v.Routes[id], id, q, base)
+				switch {
+				case lost(err):
+					break forward
+				case final(err):
+					return Result{}, err
+				case err == nil && done:
+					return got, nil
 				}
 			}
 		}

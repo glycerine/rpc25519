@@ -47,9 +47,25 @@ func (q Request) equal(other Request) bool {
 
 func (k Kind) isCAS() bool { return k == CAS || k == CAShlc }
 
+// MaxCallerHLCLead bounds how far ahead of this node's physical clock a
+// caller-supplied timestamp may be. The origin's clock advances past every
+// accepted timestamp and never comes back, at every member and across view
+// changes, so an unbounded value could use up the clock for good.
+const MaxCallerHLCLead = 30 * 24 * time.Hour
+
+// A requestError is a defect in the request itself. Retrying it, at this
+// replica or at another member, cannot succeed.
+type requestError struct{ msg string }
+
+func (e *requestError) Error() string { return e.msg }
+
+func reject(format string, args ...any) error {
+	return &requestError{fmt.Sprintf(format, args...)}
+}
+
 func (q *Request) prepare() error {
 	if q.Kind > CAShlc {
-		return errors.New("invalid register command")
+		return reject("invalid register command")
 	}
 	clockInputs := [2]*Value{q.Write, q.Expect}
 	if q.Kind.isCAS() && q.Expect != nil {
@@ -63,10 +79,13 @@ func (q *Request) prepare() error {
 	}
 	for _, v := range clockInputs {
 		if v != nil && v.Key != "" && v.Key != q.Key {
-			return fmt.Errorf("record key %q differs from request key %q", v.Key, q.Key)
+			return reject("record key %q differs from request key %q", v.Key, q.Key)
 		}
 		if v != nil && v.Hlc == math.MaxInt64 {
-			return errors.New("caller HLC has no successor")
+			return reject("caller HLC has no successor")
+		}
+		if v != nil && v.Hlc > tube.PhysicalTime48()+tube.HLC(MaxCallerHLCLead) {
+			return reject("caller HLC is more than %v ahead of this node's clock", MaxCallerHLCLead)
 		}
 	}
 	return nil
@@ -147,6 +166,35 @@ type cell struct {
 	early   map[Tag]map[string]bool
 	pending map[uint64]PeerRequest
 	answers map[uint64]Result
+	refused map[uint64]error // requests that can never be proposed here
+}
+
+// idle reports a cell that is indistinguishable from an untouched key: Valid
+// at revision zero, which implies a zero tag, with nothing waiting on it.
+func (c *cell) idle() bool {
+	return c.valid && c.state.Revision == 0 &&
+		len(c.pending)+len(c.answers)+len(c.refused)+len(c.early) == 0
+}
+
+// validated runs each time the installed candidate becomes readable. Replies
+// parked for callers that never collected them are dropped before the new
+// value answers the current waiters.
+func (r *Replica) validated(c *cell) {
+	clear(c.answers)
+	clear(c.refused)
+	c.valid = true
+	r.notify()
+	c.drain()
+}
+
+func (r *Replica) refuse(c *cell, id uint64, format string, args ...any) []Message {
+	delete(c.pending, id)
+	if c.refused == nil {
+		c.refused = make(map[uint64]error)
+	}
+	c.refused[id] = reject(format, args...)
+	r.notify()
+	return nil
 }
 
 func newCell() *cell {
@@ -233,6 +281,7 @@ type Replica struct {
 	observed *Roster
 	data     *Roster
 	granted  tube.OperatingLeaseRenewal
+	lapsed   time.Time // deadline of a grant already observed expired
 	cells    map[string]*cell
 	disk     *replicaStore
 	failed   chan struct{}
@@ -272,14 +321,28 @@ func (r *Replica) Renew(g tube.OperatingLeaseRenewal) {
 		return
 	}
 	cmp := g.Vers.VersionCompare(&r.granted.Vers)
+	if cmp > 0 {
+		r.lapsed = time.Time{}
+	}
 	if cmp > 0 || cmp == 0 && g.Until.After(r.granted.Until) {
 		r.granted = g
 	}
 }
 
+// open reports whether this replica may serve under its current grant. Once
+// a grant has been seen to expire the others may fence this replica out, so
+// that grant stays expired even if the wall clock later steps backwards.
+// Only a grant with a later deadline reopens the replica. Caller holds r.mu.
 func (r *Replica) open() bool {
-	return !r.stopped && r.storeErr == nil && r.data != nil && r.observed != nil && r.data.View.VersionEqual(&r.observed.View) &&
-		r.granted.Vers.VersionEqual(&r.data.View) && r.now().Before(r.granted.Until.Add(-r.drift))
+	if r.stopped || r.storeErr != nil || r.data == nil || r.observed == nil || !r.data.View.VersionEqual(&r.observed.View) ||
+		!r.granted.Vers.VersionEqual(&r.data.View) || !r.granted.Until.After(r.lapsed) {
+		return false
+	}
+	if !r.now().Before(r.granted.Until.Add(-r.drift)) {
+		r.lapsed = r.granted.Until
+		return false
+	}
+	return true
 }
 
 // install takes only an activation selected by the Tube manifest store.
@@ -341,8 +404,27 @@ func (r *Replica) cell(k string) *cell {
 
 // Try samples a leased local read or receipt. Pending work is driven by Tick.
 // Service.Do binds retries across replicas to the original revision.
+//
+// The ID of a read names one invocation: it is the handle under which the
+// replica parks the reply while the caller polls. Reusing it for a later read
+// of the same key can collect a reply parked for the earlier one. Service.Do
+// assigns its own handle to every read for that reason.
 func (r *Replica) Try(q Request) (Result, bool, error) {
 	return r.try(q, nil)
+}
+
+// reused reports an update ID that this replica already holds for a
+// different pending command. Service.Do asks before it has a base revision,
+// when try is not yet reachable.
+func (r *Replica) reused(q Request) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c := r.cells[q.Key]; c != nil {
+		if prior, pending := c.pending[q.ID]; pending && !prior.Command.equal(q) {
+			return reject("request ID %d reused", q.ID)
+		}
+	}
+	return nil
 }
 
 func (r *Replica) try(q Request, base *uint64) (Result, bool, error) {
@@ -357,14 +439,25 @@ func (r *Replica) try(q Request, base *uint64) (Result, bool, error) {
 	if !r.open() {
 		return Result{}, false, ErrUnavailable
 	}
-	c := r.cell(q.Key)
+	c := r.cells[q.Key]
+	if c == nil {
+		if q.Kind == Read {
+			// An untouched key is Valid at revision zero and absent.
+			return Result{}, true, nil
+		}
+		c = r.cell(q.Key)
+	}
 	prior, pending := c.pending[q.ID]
 	if pending && !prior.Command.equal(q) {
-		return Result{}, false, fmt.Errorf("request ID %d reused", q.ID)
+		return Result{}, false, reject("request ID %d reused", q.ID)
 	}
 	if got, ok := c.answers[q.ID]; ok {
 		delete(c.answers, q.ID)
 		return got.clone(), true, nil
+	}
+	if err, ok := c.refused[q.ID]; ok {
+		delete(c.refused, q.ID)
+		return Result{}, false, err
 	}
 	if q.Kind == Read {
 		if c.valid {
@@ -449,15 +542,18 @@ func (r *Replica) drive(c *cell, key string) []Message {
 				found = true
 			}
 		}
-		if !found || c.tag.Round == math.MaxUint64 || c.state.Revision == math.MaxUint64 {
+		if !found {
 			return nil
+		}
+		if c.tag.Round == math.MaxUint64 || c.state.Revision == math.MaxUint64 {
+			return r.refuse(c, chosen.ID, "Hermes round or revision space is exhausted for key %q", key)
 		}
 		var version tube.HLC
 		conditional := chosen.Kind.isCAS()
 		swapped := conditional && chosen.matches(c.state.Value)
 		if !conditional || swapped {
 			if r.clock == math.MaxInt64 {
-				return nil
+				return r.refuse(c, chosen.ID, "Hermes write clock is exhausted")
 			}
 			var observed tube.HLC
 			if chosen.Write != nil {
@@ -481,10 +577,7 @@ func (r *Replica) drive(c *cell, key string) []Message {
 		}
 	}
 	if len(c.acks) == len(r.data.Members) {
-		clear(c.answers)
-		c.valid = true
-		r.notify()
-		c.drain()
+		r.validated(c)
 		return r.broadcast(c, key, Validate)
 	}
 	return r.broadcast(c, key, Invalidate)
@@ -504,7 +597,12 @@ func (r *Replica) Tick() []Message {
 		if !r.open() {
 			break
 		}
-		out = append(out, r.drive(r.cells[k], k)...)
+		c := r.cells[k]
+		if c.idle() {
+			delete(r.cells, k)
+			continue
+		}
+		out = append(out, r.drive(c, k)...)
 	}
 	return out
 }
@@ -516,7 +614,13 @@ func (r *Replica) Deliver(m Message) []Message {
 		!m.View.VersionEqual(&r.data.View) {
 		return nil
 	}
-	c := r.cell(m.Key)
+	c := r.cells[m.Key]
+	if c == nil {
+		if m.Kind == Validate {
+			return nil // nothing is installed here to validate
+		}
+		c = r.cell(m.Key)
+	}
 	out := r.receive(c, m)
 	if c.valid && len(c.pending) > 0 && r.open() {
 		out = append(out, r.drive(c, m.Key)...)
@@ -575,10 +679,7 @@ func (r *Replica) receive(c *cell, m Message) []Message {
 		}
 	case Validate:
 		if c.tag == m.Tag && !c.valid {
-			clear(c.answers)
-			c.valid = true
-			r.notify()
-			c.drain()
+			r.validated(c)
 		}
 	}
 	return nil

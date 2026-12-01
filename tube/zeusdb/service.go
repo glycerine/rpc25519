@@ -113,6 +113,10 @@ func (s *Service) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() {
+		// This incarnation cannot serve again. Publication needs every roster
+		// member, so give up the seat now instead of blocking the others
+		// until the czar notices a member that no longer acknowledges.
+		s.member.Czar.Halt.RequestStop()
 		if s.m != nil {
 			s.m.abort(ErrUnavailable)
 		}
@@ -163,7 +167,10 @@ func (s *Service) Run(ctx context.Context) error {
 		case u := <-s.member.UpcallMembershipChangeCh:
 			v, err := roster(u)
 			if err != nil {
-				return err
+				// Fail closed without leaving: a grant for a view this
+				// member has not adopted cannot open it.
+				s.activationErr = err
+				continue
 			}
 			if s.observed == nil || v.View.VersionGT(&s.observed.View) {
 				clear(exchanges)
@@ -216,9 +223,12 @@ func (m *machine) needsExchange(to string, delivered exchangeMarks, retry bool) 
 	if m.id == m.driver {
 		marks.directive = m.directive
 	}
+	// Every peer hears a new phase, not only the driver: a requester whose
+	// reserved slot arrived ahead of the grant resends once it learns that
+	// this member has installed the generation.
 	work := marks.issued > peer.Accepted || marks.published > peer.Validated ||
 		marks.directive > peer.Reached || marks.ticket != 0 ||
-		(to == m.driver && marks.reached > delivered.reached)
+		marks.reached > delivered.reached
 	return marks, work && (marks != delivered || retry)
 }
 

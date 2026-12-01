@@ -53,6 +53,9 @@ type Ticket struct {
 	Origin string
 	Seq    uint64
 	Keys   []string
+	// ReadOnly marks a blocked snapshot read. Its grant reserves a turn on
+	// the drained store and leaves write ownership where it was.
+	ReadOnly bool
 }
 type Packet struct {
 	View     tube.RMVersionTuple
@@ -258,8 +261,10 @@ func (m *machine) handoff(step uint64, t Ticket) {
 		if t.Origin == m.id && (len(m.queue) == 0 || m.queue[0].ticket != t.Seq || !slices.Equal(m.queue[0].keys, t.Keys)) {
 			return
 		}
-		for _, k := range t.Keys {
-			m.owners[k] = t.Origin
+		if !t.ReadOnly {
+			for _, k := range t.Keys {
+				m.owners[k] = t.Origin
+			}
 		}
 	}
 	m.mark = step
@@ -329,6 +334,26 @@ func (m *machine) progress() {
 	for len(m.slots) > 0 && m.slots[0].slot.Seq <= validated {
 		m.slots = slices.Delete(m.slots, 0, 1)
 	}
+	m.admit()
+	if m.id == m.driver && m.err == nil {
+		before := m.mark
+		m.remember(m.request())
+		m.advanceDirectory()
+		if m.mark != before && m.err == nil {
+			// The driver reaches each phase here, after its own admission
+			// pass. Give a call that was waiting for the release its turn.
+			m.admit()
+			m.remember(m.request())
+		}
+	}
+}
+
+// admit starts queued calls in FIFO order. Only a call that cannot run at
+// this member takes an ownership ticket: a write whose footprint it does not
+// own, or a read behind an unvalidated write. A write this member already
+// owns waits here for the release or for a free slot, and a read of a
+// validated footprint is sampled in any ownership phase.
+func (m *machine) admit() {
 	for len(m.queue) > 0 && m.leased() && m.err == nil {
 		c := m.queue[0]
 		if c.ticket != 0 {
@@ -337,12 +362,13 @@ func (m *machine) progress() {
 		canRun := m.readable(c.keys)
 		if !c.readOnly {
 			canRun = m.owns(m.id, c.keys)
-			if canRun && m.mark%phases == released && len(m.slots) >= window {
-				// Validation receipts free capacity at this owner.
+			if canRun && (m.mark%phases != released || len(m.slots) >= window) {
+				// Every member passes through the released step, and
+				// validation receipts free capacity at this owner.
 				break
 			}
 		}
-		if m.mark%phases != released || !canRun {
+		if !canRun {
 			if m.nextTicket == math.MaxUint64 {
 				m.err = errors.New("ZeusDB ownership ticket sequence exhausted")
 				return
@@ -354,15 +380,11 @@ func (m *machine) progress() {
 		m.queue = slices.Delete(m.queue, 0, 1)
 		m.issue(c)
 	}
-	if m.id == m.driver && m.err == nil {
-		m.remember(m.request())
-		m.advanceDirectory()
-	}
 }
 func (m *machine) request() Ticket {
 	if len(m.queue) > 0 && m.queue[0].ticket != 0 {
 		c := m.queue[0]
-		return Ticket{m.id, c.ticket, c.keys}
+		return Ticket{Origin: m.id, Seq: c.ticket, Keys: c.keys, ReadOnly: c.readOnly}
 	}
 	return Ticket{}
 }

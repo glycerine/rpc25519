@@ -1,14 +1,15 @@
 # Hermes code review · 1 December 2026
 
-Reviewed: every non-generated Go file in `tube/hermes/` (`replica.go`, `storage.go`, `membership.go`, `service.go`, `circuit.go`, `client.go`, `wire.go`), the tests, `README.md`, the specs in `proof/`, the original artifact in `orig_pub/Hermes/`, and the parts of `tube/czar.go`, `tube/hlc.go`, `tube/dbclient/` and YogaDB that Hermes depends on. Branch `review` at `046ddd39`.
+Reviewed: every non-generated Go file in `tube/hermes/` (`replica.go`, `storage.go`, `membership.go`, `service.go`, `circuit.go`, `client.go`, `wire.go`), the tests, `README.md`, the specs in `proof/`, the original artifact in `orig_pub/Hermes/`, and the parts of `tube/czar.go`, `tube/hlc.go`, `tube/dbclient/` and YogaDB that Hermes depends on. Branch `review`, first at `046ddd39` and rechecked after the rebase at `0c5c474d` (which changed only test files under `hermes/`).
 
 ## Summary
 
-The core protocol is sound. I could not construct a safety violation in the INV/ACK/VAL state machine, the O3 direct-ACK path, revision pinning, or the fenced handoff, and the existing randomized schedules with the Porcupine checker pass. The defects are at the edges: the client-facing reply cache, the clock inputs, the service retry loop, and the boundary with Tube membership.
+The core protocol is sound. I could not construct a safety violation in the INV/ACK/VAL state machine, the O3 direct-ACK path, revision pinning, or the fenced handoff, and the existing randomized schedules with the Porcupine checker pass. The defects are at the edges: the client-facing reply cache, the clock inputs, the service retry loop, the boundary with Tube membership, and one recovery path that ZeusDB has already fixed and Hermes has not.
 
 | ID | Severity | Kind | One line | Red test |
 | --- | --- | --- | --- | --- |
 | H1 | High | Safety | A parked read reply is handed to a later read that reuses the ID: stale read | `TestReviewH1_ReadIDReuseReturnsStaleValue` |
+| H10 | High | Liveness | With one Tube voter permanently isolated, the surviving non-czar replica never installs the new view; writes stop for good | `TestReviewH10_SurvivorsRecoverWhileOneVoterStaysIsolated` (synctest) |
 | H7 | High | Availability | A member's TCP reconnect to the czar bumps the view with unchanged members; Hermes stops for about 6 s | `TestReviewH7_ReconnectOfSameIncarnationMustNotBumpMembershipVersion` (in `tube/`) |
 | H2 | Medium | Liveness | One write with a huge caller HLC freezes all writes, cluster-wide, permanently | `TestReviewH2_CallerHLCFreezesAllWrites` |
 | H8 | Medium | Availability | After `Service.Run` returns the replica stays in the roster and blocks all writes for about 19 s | `TestReviewH8_ExitedServiceLeavesRosterPromptly` (synctest) |
@@ -19,12 +20,12 @@ The core protocol is sound. I could not construct a safety violation in the INV/
 | H6 | Low | Hardening | A grant already seen expired serves again if the wall clock steps back | `TestReviewH6_ExpiredGrantStaysExpiredWhenClockStepsBack` |
 | T1 | Test | Flake | `TestTubeMembershipAndActivation` fails 7 of 14 times after another synctest test, 4 of 358 alone | existing test |
 
-All ten red tests are checked in and fail today for the stated reason. Nothing in the non-test source was changed.
+All eleven red tests are checked in and fail today for the stated reason. Nothing in the non-test source was changed.
 
 ```sh
 cd tube/hermes
 go test -count=1 -run '^TestReview' .                  # H1–H6
-go test -tags synctest -count=1 -run '^TestReview' .   # adds H8, H9
+go test -tags synctest -count=1 -run '^TestReview' .   # adds H8, H9, H10
 cd .. && go test -count=1 -run '^TestReviewH7' .       # H7, in package tube
 ```
 
@@ -82,6 +83,22 @@ The red test also asserts the czar still records the new source address, so a fi
 
 I do not recommend a Hermes-side shortcut (skipping the fence when the member set is unchanged). The fence is what makes it safe to promote a donor's tentative successor at activation while a lagging member can still read the parent under its old grant. Removing it needs a different handoff rule and new proofs.
 
+### H10 · A permanently isolated Tube voter stops the survivors from recovering
+
+**Where.** `membership.go:70-91` (`tubeStore.Load`), in particular `:80`. Compare `zeusdb/membership.go:69-100`.
+
+**What happens.** Isolate one data member together with the Tube voter beside it and never heal. The other two voters keep a Raft quorum, Tube removes the lost member, and the czar publishes a two-member roster. The survivor that becomes czar loads the activation record and installs the new view. The other survivor's Tube client has lost its Raft leader, so its manifest read fails with "no leader known". `Load` then calls `HelperFindLeader` inside the same five-second deadline as the read that just failed. The isolated voter swallows that deadline, on every attempt, so the client never learns the new leader. `reconcile` returns the error, `Service.Run` discards it (`service.go:124`), and the replica sits sealed with a valid grant for a view it never installs. It never ACKs, so no write commits in the new view. Reads continue at the one replica that did install.
+
+This is the scenario ZeusDB's design note calls out under "Availability during a persistent partition". ZeusDB hit the same failure, and its verification record says so: "Manifest discovery now gives each configured Tube voter its own bounded probe after a failed read. An isolated voter could otherwise consume the discovery deadline." That fix was made in `zeusdb/membership.go` and not carried to Hermes. Hermes has no test that holds a partition open; every Hermes fault schedule heals before checking progress.
+
+**Red test.** `TestReviewH10_SurvivorsRecoverWhileOneVoterStaysIsolated` (synctest), modelled on `zeusdb.TestNoHealPartition`. Three runs, same result each time; which survivor is stuck depends on which one becomes czar.
+
+```
+after one minute with a Raft quorum intact: member-1 serving=true (manifest read: <nil>), member-2 serving=false (manifest read: ahem. no leader known to me (node 'member-2'))
+```
+
+**Fix.** Port ZeusDB's fallback: give the read its own three-second deadline, and after a failed read probe each voter in `cfg.Node2Addr` with `GetPeerListFrom` under its own one-second deadline taken from the outer context, stopping at the one that reports itself leader and closing the circuits to the others. I applied exactly that to `tubeStore.Load` through a build overlay and reran the test: both survivors were serving within 20 s and the test passed. Then keep the test. See S9 for why this drifted.
+
 ### H2 · A caller-supplied HLC can saturate the cluster clock
 
 **Where.** `replica.go:462-469` (the origin folds `Write.Hlc`, and for non-CAS kinds `Expect.Hlc`, into `r.clock`), `replica.go:459` (`if r.clock == math.MaxInt64 { return nil }`), `replica.go:68` (only the single value `MaxInt64` is rejected), `replica.go:305` and `:535` and `storage.go:237` (the clock is taken from checkpoints, INVs and disk).
@@ -98,7 +115,7 @@ replica b can no longer propose any write: clock=9223372036854775807 (MaxInt64=t
 
 **Fix.**
 
-1. Bound the lead a caller may claim. In `try`, after `prepare`, reject a `Write.Hlc` (and a non-CAS `Expect.Hlc`) whose physical part exceeds `tube.PhysicalTime48()` plus a configured lead. Compare against the same physical clock the HLC code uses, not `r.now`: the unit fixtures run `r.now` at Unix time 100 while `TestRecordVersionAndOwnership` and `TestTubeMembershipAndActivation` deliberately send a timestamp one hour ahead of real time and expect it to be absorbed. A default lead of 24 h keeps both passing.
+1. Bound the lead a caller may claim. In `try`, after `prepare`, reject a `Write.Hlc` (and a non-CAS `Expect.Hlc`) whose physical part exceeds `tube.PhysicalTime48()` plus a configured lead. Compare against the same physical clock the HLC code uses, not `r.now`: the unit fixtures run `r.now` at Unix time 100 while `TestRecordVersionAndOwnership` and `TestTubeMembershipAndActivation` deliberately send a timestamp one hour ahead of real time and expect it to be absorbed. ZeusDB has the same defect and its `TestServiceDiskRestart` goes 2^48 ns (about 3.3 days) ahead, so use one bound for both: a default lead of 30 days keeps all three tests passing.
 2. Make exhaustion loud. The two silent `return nil` exits in `drive` (`:452`, `:459`) should fail the chosen request with a distinct error rather than leave it pending forever.
 
 With any finite lead the clock cannot run away: beyond physical time it advances one 65 µs unit per 65,536 writes.
@@ -204,7 +221,7 @@ The fence in `reconcile` (`membership.go:308`) has the mirror-image exposure to 
 
 ### T1 · `TestTubeMembershipAndActivation` is flaky, and order-dependent
 
-On the untouched tree the test fails at `tube_test.go:305`, always with the same message:
+On the untouched tree the test fails at `tube_test.go:265` (line 305 before the benchmark helpers moved to `cluster_test.go`), always with the same message:
 
 ```
 superseded forwarded CAS returned replica has no active leased data view
@@ -242,6 +259,8 @@ Each of these preserves behavior. They are ordered by how much they remove.
 
 **S8. Unexport or pin `Replica.Try`.** It submits updates with no base revision. An unpinned retry after the receipt has been superseded applies the update twice; the comment on `Service.Do` says so. Only tests need the unpinned form.
 
+**S9. Share the adapter code with ZeusDB.** `hermes/` and `zeusdb/` each carry their own copy of `roster()`, `ManifestStore`/`tubeStore` (`Load`, `Publish`, the staged genesis), `resolvedPath`/`separateDataDir`/`dataPath`, the lock-and-header part of `openStore`, and the circuit plumbing (`link`, `forget`, `readReplies`, `request`, `serve`, `sendFragment`). The copies have already diverged in ways that matter: ZeusDB's `Load` has the per-voter probe and Hermes' does not (H10); ZeusDB's links own their physical client and retire links to departed incarnations, Hermes' do not. A small shared package for the membership adapter, the manifest store and the circuit peer would remove roughly 400 duplicated lines and make a fix land in both systems at once. H7 and H8 also apply to both.
+
 ## Deviations from the original Hermes
 
 I compared against `orig_pub/Hermes/tla/Hermes.tla` and `HermesRMWs.tla`. The deviations are deliberate and I agree with each.
@@ -274,7 +293,7 @@ One idea I considered and am not recommending now: a replica that learns a candi
 - **Clocks.** Lease safety assumes skew within `ClockDriftBound` and no wall-clock steps (H6). `Attach` accepts a drift bound of zero.
 - **Tube reads.** `tubeStore.Load` must be linearizable. A stale "key not found" would make a replica with an installed database call `failStore` (`membership.go:286-294`), which is permanent.
 - **Handoff cost.** Every real membership change stops reads and writes for the remaining czar lease plus drift, about 6 s with the current constants.
-- **Size.** The checkpoint is the whole keyspace in one Tube value and one snapshot fragment. Deleted keys keep their metadata forever (needed so that a revision-pinned retry cannot be reapplied to a recreated key). All values are held in memory.
+- **Size.** The checkpoint is the whole keyspace in one Tube value and one snapshot fragment, and the snapshot request has a fixed one-second budget (`circuitTimeout` in `circuit.go:281`; the two-second `trial` context in `reconcile` never gets to apply). A donor that cannot scan, encode and send its whole state inside that second can never complete a handoff. Deleted keys keep their metadata forever (needed so that a revision-pinned retry cannot be reapplied to a recreated key). All values are held in memory.
 - **Throughput.** Each acceptance is one synced YogaDB transaction under the replica-wide mutex, so reads on every key wait for it.
 - **Operation IDs.** A receipt is matched by ID alone. Two clients using the same ID for different updates on one key means the second is told it succeeded with the first one's result. `KeyState` could carry a digest of the request to detect this.
 - **Observability.** `reconcile` errors are discarded (`service.go:124`). "waiting for a sealed donor" and "Tube roster differs from activated roster" are states an operator needs to see.

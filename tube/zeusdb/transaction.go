@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"time"
 
 	"github.com/glycerine/rpc25519/tube"
 	"github.com/glycerine/yogadb"
@@ -39,6 +40,12 @@ type Op struct {
 	Value *Value
 }
 type Transaction []Op
+
+// MaxCallerHLCLead bounds how far ahead of this node's physical clock a
+// caller-supplied write timestamp may be. The owner's clock advances past
+// every accepted timestamp and never comes back, at every member and across
+// view changes, so an unbounded value could use up the clock for good.
+const MaxCallerHLCLead = 30 * 24 * time.Hour
 
 // Result contains the previous value for each executed operation, in order.
 // A failed Check includes its actual value and rolls back the entire program.
@@ -76,6 +83,9 @@ func (tx Transaction) prepare() (program Transaction, keys []string, readOnly bo
 			}
 			if op.Value.Hlc == math.MaxInt64 {
 				return nil, nil, false, errors.New("caller HLC has no successor")
+			}
+			if op.Value.Hlc > tube.PhysicalTime48()+tube.HLC(MaxCallerHLCLead) {
+				return nil, nil, false, fmt.Errorf("caller HLC is more than %v ahead of this node's clock", MaxCallerHLCLead)
 			}
 		}
 		op.Value = copyValue(op.Value)

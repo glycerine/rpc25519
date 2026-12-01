@@ -9,10 +9,13 @@ package hermes
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	rpc "github.com/glycerine/rpc25519"
 	"github.com/glycerine/rpc25519/tube"
 )
 
@@ -26,10 +29,15 @@ func startMemberSplit(t *testing.T, clus *tube.TubeCluster, name string) (s *Ser
 	cfg.ClockDriftBound = 500 * time.Millisecond
 	m := tube.NewRMember(t.Name(), &cfg)
 	m.TestingAmCzarCh = nil
-	m.Start()
+	if err := m.StartAndWait(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s, err := Attach(ctx, m, 150*time.Millisecond)
 	if err != nil {
+		cancel()
+		m.Czar.Halt.RequestStop()
+		<-m.Czar.Halt.Done.Chan
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -123,6 +131,77 @@ func TestReviewH9_CallerDeadlineMustNotCloseSharedCircuit(t *testing.T) {
 		peer.mu.Unlock()
 		if !kept {
 			t.Fatalf("one caller's expired deadline (%v) closed the circuit shared with replication traffic", err)
+		}
+	})
+}
+
+// H10. One data member and its colocated Tube voter are cut off and never
+// come back. The two survivors keep a Raft quorum and Tube removes the lost
+// member, so they must form a two-member view and serve. The survivor that
+// becomes czar does. The other one's Tube client has lost its Raft leader,
+// and tubeStore.Load tries to recover with HelperFindLeader inside the same
+// deadline as the failed read; the isolated voter consumes that deadline on
+// every attempt. The replica never loads the activation record, never
+// installs the view, and never ACKs, so no write can commit.
+//
+// ZeusDB hit the same failure and fixed it by probing each configured voter
+// with its own bound (zeusdb/membership.go). zeusdb.TestNoHealPartition is
+// the model for this test.
+func TestReviewH10_SurvivorsRecoverWhileOneVoterStaysIsolated(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	synctest.Test(t, func(t *testing.T) {
+		rpc.PrepareForSimnet(73, true)
+		cfg := tube.NewTubeConfigTest(3, t.Name(), true)
+		cfg.InitialSimnetScenario = 73
+		cfg.RpcCfg.InitialSimnetScenario = 73
+		clus, _, _, _ := tube.SetupTestClusterWithCustomConfig(cfg, t, 3, 0, 818)
+		sim := cfg.RpcCfg.GetSimnet()
+		defer func() { clus.Close(); <-sim.Halt.Done.Chan }()
+		peers := make([]*Service, 3)
+		for i := range peers {
+			var stop func()
+			peers[i], stop = startMemberWithConfig(t, *cfg, fmt.Sprintf("member-%d", i))
+			defer stop()
+		}
+		for _, p := range peers {
+			waitInstalled(t, p, 3)
+		}
+		a, b, c := peers[0], peers[1], peers[2]
+		do := func(s *Service, q Request) (Result, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			return s.Do(ctx, q)
+		}
+		if _, err := do(a, Request{Key: "x", ID: 1, Kind: Put, Write: Bytes("old")}); err != nil {
+			t.Fatal(err)
+		}
+		// Isolate A and the Tube voter beside it. Nothing is healed below.
+		if _, err := sim.AlterHost(a.member.TubeClient().MyPeer.BaseServerName, rpc.ISOLATE); err != nil {
+			t.Fatal(err)
+		}
+		clus.IsolateNode(0)
+
+		leasedPair := func(s *Service) bool {
+			s.replica.mu.Lock()
+			defer s.replica.mu.Unlock()
+			return s.replica.open() && len(s.replica.data.Members) == 2
+		}
+		start := time.Now()
+		for !(leasedPair(b) && leasedPair(c)) {
+			if time.Since(start) > time.Minute {
+				_, _, loadB := b.store.Load(context.Background())
+				_, _, loadC := c.store.Load(context.Background())
+				t.Fatalf("after one minute with a Raft quorum intact: member-1 serving=%t (manifest read: %v), member-2 serving=%t (manifest read: %v)",
+					leasedPair(b), loadB, leasedPair(c), loadC)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if _, err := do(b, Request{Key: "x", ID: 2, Kind: Put, Write: Bytes("new")}); err != nil {
+			t.Fatalf("write on the surviving pair: %v", err)
+		}
+		got, err := do(c, Request{Key: "x", ID: 3})
+		if err != nil || got.Before == nil || string(got.Before.Value) != "new" {
+			t.Fatalf("read on the surviving pair: %+v, %v", got.Before, err)
 		}
 	})
 }

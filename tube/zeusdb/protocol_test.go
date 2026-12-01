@@ -341,15 +341,15 @@ func TestExchangeOnlyOnNewWorkOrRepair(t *testing.T) {
 
 func TestNextOwnershipTicketDuringRelease(t *testing.T) {
 	m := cluster("a", "b", "c")[0]
-	old := Ticket{"b", 1, []string{"x"}}
-	other := Ticket{"c", 1, []string{"y"}}
-	next := Ticket{"b", 2, []string{"z"}}
+	old := Ticket{Origin: "b", Seq: 1, Keys: []string{"x"}}
+	other := Ticket{Origin: "c", Seq: 1, Keys: []string{"y"}}
+	next := Ticket{Origin: "b", Seq: 2, Keys: []string{"z"}}
 	m.grant = old
 	m.requests = []Ticket{old, other}
 	m.remember(next)
 	m.remember(old)
 	m.remember(next)
-	m.remember(Ticket{"b", 3, next.Keys})
+	m.remember(Ticket{Origin: "b", Seq: 3, Keys: next.Keys})
 	if len(m.requests) != 2 || m.afterGrant.Origin != next.Origin || m.afterGrant.Seq != next.Seq {
 		t.Fatalf("unexpected queued requests %+v or deferred ticket %+v", m.requests, m.afterGrant)
 	}
