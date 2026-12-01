@@ -20,7 +20,20 @@ import (
 // From this package directory:
 //
 //	go test -run '^$' -bench '^BenchmarkTransactions$' -benchtime=3s -count=3
-func BenchmarkTransactions(b *testing.B) {
+func BenchmarkTransactions(b *testing.B) { benchmarkTransactions(b) }
+
+// BenchmarkTransactionsRAM is the same workload with every data replica
+// attached as ConfigHermes{RAM_only: true}: no YogaDB store, so nothing is written
+// before an acknowledgment. This is the configuration to compare with the
+// memory-only rates in the published Hermes evaluation.
+//
+//	go test -run '^$' -bench '^BenchmarkTransactions(RAM)?$' -benchtime=3s -count=3
+func BenchmarkTransactionsRAM(b *testing.B) {
+	useRAMOnly(b)
+	benchmarkTransactions(b)
+}
+
+func benchmarkTransactions(b *testing.B) {
 	const replicas = 3
 	base := b.TempDir()
 	b.Setenv("ZDB_PAXOS_DATA_DIR", base)

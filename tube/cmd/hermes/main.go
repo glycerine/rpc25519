@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -40,7 +42,15 @@ func run(ctx context.Context) error {
 		<-member.Czar.Halt.Done.Chan
 	}()
 
-	service, err := hermes.Attach(ctx, member, retryInterval)
+	// HERMES_RAM_ONLY runs the data plane without its YogaDB store, for
+	// comparison with memory-only systems.
+	hcfg := hermes.ConfigHermes{Retry: retryInterval}
+	if raw := os.Getenv("HERMES_RAM_ONLY"); raw != "" {
+		if hcfg.RAM_only, err = strconv.ParseBool(raw); err != nil {
+			return fmt.Errorf("HERMES_RAM_ONLY=%q is not a boolean", raw)
+		}
+	}
+	service, err := hermes.Attach(ctx, member, hcfg)
 	if err != nil {
 		return err
 	}

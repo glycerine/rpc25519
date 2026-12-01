@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -51,7 +52,15 @@ func run(ctx context.Context, configPath string) error {
 		<-member.Czar.Halt.Done.Chan
 	}()
 
-	service, err := zeusdb.Attach(ctx, member, 150*time.Millisecond)
+	// ZEUSDB_RAM_ONLY runs the data plane without its YogaDB store, for
+	// comparison with memory-only systems.
+	zcfg := zeusdb.ConfigZeus{Retry: 150 * time.Millisecond}
+	if raw := os.Getenv("ZEUSDB_RAM_ONLY"); raw != "" {
+		if zcfg.RAM_only, err = strconv.ParseBool(raw); err != nil {
+			return fmt.Errorf("ZEUSDB_RAM_ONLY=%q is not a boolean", raw)
+		}
+	}
+	service, err := zeusdb.Attach(ctx, member, zcfg)
 	if err != nil {
 		return err
 	}

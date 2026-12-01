@@ -59,7 +59,7 @@ func TestReviewZ5_ExitedServiceLeavesRosterPromptly(t *testing.T) {
 		}()
 		runCtx, cancelRun := context.WithCancel(context.Background())
 		defer cancelRun()
-		c, err := Attach(runCtx, m, 100*time.Millisecond)
+		c, err := Attach(runCtx, m, ConfigZeus{Retry: 100 * time.Millisecond})
 		if err != nil {
 			t.Fatal(err)
 		}

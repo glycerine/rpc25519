@@ -29,14 +29,107 @@ type Service struct {
 	m             *machine
 	storageErr    error
 	activationErr error
+	// ram replaces disk in a RAM-only replica; exactly one of them is set.
+	ram *ramImage
+}
+
+// ConfigZeus configures the ZeusDB data plane of one replica. Everything
+// about Tube membership, networking and clocks comes from the RMember.
+type ConfigZeus struct {
+	// Retry paces failed peer exchanges, retransmits outstanding work when a
+	// peer stops advancing, and is how often a due view change is retried.
+	// It must be positive.
+	Retry time.Duration
+
+	// RAM_only keeps the data plane in memory. No YogaDB store is opened, so
+	// a slot is acknowledged without being written anywhere and a process
+	// that stops takes its copy with it. Durability then rests on
+	// replication alone, as in the published Zeus evaluation: a transaction
+	// is in every member's memory before it is published, and a view change
+	// recovers from the members that remain. Data is lost if every member of
+	// a view stops before the next view is activated, and the tablespace then
+	// stays closed (a new member waits for a witness that cannot answer)
+	// until its activation table in Tube is removed. It is meant for
+	// comparing throughput against memory-only systems.
+	RAM_only bool
+}
+
+// ramImage is what a RAM-only replica has in place of its sealed disk: the
+// header a store would carry, and the machine of the last installed view
+// once a newer view has deposed it. A deposed machine is never driven again,
+// so it is the same frozen image a disk would hold.
+type ramImage struct {
+	view   diskView
+	sealed *machine
+}
+
+// header says which view this replica last installed, and as whom.
+func (s *Service) header() diskView {
+	switch {
+	case s.disk != nil:
+		return s.disk.view
+	case s.ram != nil:
+		return s.ram.view
+	}
+	return diskView{}
+}
+
+// image returns the sealed image of the last installed view. Caller has
+// established, from the header and the observed roster, that it is sealed.
+func (s *Service) image(full bool) (Snapshot, error) {
+	if s.disk != nil {
+		return s.disk.snapshot(full)
+	}
+	if s.ram == nil || s.ram.sealed == nil {
+		return Snapshot{}, ErrUnavailable
+	}
+	return s.ram.sealed.image(full), nil
+}
+
+// adopt records the newly selected checkpoint as this replica's installed
+// view, durably when there is a disk.
+func (s *Service) adopt(cp Checkpoint) error {
+	if s.disk != nil {
+		return s.disk.install(s.id, cp)
+	}
+	s.ram.view = diskView{Cluster: s.ram.view.Cluster, Tablespace: s.ram.view.Tablespace, Owner: s.id, Roster: cp.Roster}
+	s.ram.sealed = nil
+	return nil
+}
+
+// observe adopts a newer roster and deposes the machine of the view it
+// replaces. It runs on the event loop and reports whether anything changed.
+func (s *Service) observe(v Roster) bool {
+	if s.observed != nil && !v.View.VersionGT(&s.observed.View) {
+		return false
+	}
+	s.observed = &v
+	s.transport.retireAbsent(v.Members)
+	if s.m != nil {
+		s.m.abort(ErrUnavailable)
+		if s.ram != nil {
+			// Sealed from here on: nothing drives a machine that is no
+			// longer s.m. It is this replica's witness for its view.
+			s.ram.sealed = s.m
+		}
+		s.m = nil
+	}
+	return true
+}
+
+func (s *Service) closeStore() {
+	if s.disk != nil {
+		s.disk.close()
+	}
 }
 
 var attached sync.Map
 
 // Attach takes ownership of this dedicated RMember's membership upcalls.
-// ZEUSDB_DATA_DIR overrides the independent local YogaDB directory.
-func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service, error) {
-	if m == nil || retry <= 0 {
+// The replica is persistent unless cfg.RAM_only is set; ZEUSDB_DATA_DIR
+// overrides the independent local YogaDB directory.
+func Attach(ctx context.Context, m *tube.RMember, cfg ConfigZeus) (*Service, error) {
+	if m == nil || cfg.Retry <= 0 {
 		return nil, errors.New("invalid ZeusDB service configuration")
 	}
 	select {
@@ -53,20 +146,24 @@ func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service
 		return nil, errors.New("ZeusDB already attached to this incarnation")
 	}
 	id := m.TubeClient().GetMyPeerDetail().PeerID
-	path, err := dataPath(m)
-	if err != nil {
-		attached.Delete(m)
-		return nil, err
+	s := &Service{id: id, member: m, store: newTubeStore(m), period: cfg.Retry, events: make(chan func()), done: make(chan struct{})}
+	if cfg.RAM_only {
+		// Like a store that this incarnation has opened and not installed.
+		s.ram = &ramImage{view: diskView{Cluster: m.Cfg.ClusterID, Tablespace: m.TableSpace, Joined: []string{id}}}
+	} else {
+		path, err := dataPath(m)
+		if err == nil {
+			s.disk, err = openStore(id, path, m.Cfg.ClusterID, m.TableSpace, m.Cfg.NoDisk)
+		}
+		if err != nil {
+			attached.Delete(m)
+			return nil, err
+		}
 	}
-	disk, err := openStore(id, path, m.Cfg.ClusterID, m.TableSpace, m.Cfg.NoDisk)
-	if err != nil {
-		attached.Delete(m)
-		return nil, err
-	}
-	s := &Service{id: id, member: m, disk: disk, store: newTubeStore(m), period: retry, events: make(chan func()), done: make(chan struct{})}
+	var err error
 	s.transport, err = startCircuitPeer(s)
 	if err != nil {
-		disk.close()
+		s.closeStore()
 		attached.Delete(m)
 		return nil, err
 	}
@@ -76,7 +173,7 @@ func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service
 		if s.started.CompareAndSwap(false, true) {
 			close(s.done)
 			s.transport.close()
-			s.disk.close()
+			s.closeStore()
 		}
 		attached.Delete(m)
 	}()
@@ -126,7 +223,7 @@ func (s *Service) Run(ctx context.Context) error {
 		cancel()
 		s.transport.close()
 		workers.Wait()
-		s.disk.close()
+		s.closeStore()
 	}()
 	if err := dbclient.Serve(ctx, s.member.TubeClient().Srv, dbclient.Zeus, s.clientRequest); err != nil {
 		return err
@@ -174,14 +271,8 @@ func (s *Service) Run(ctx context.Context) error {
 				s.activationErr = err
 				continue
 			}
-			if s.observed == nil || v.View.VersionGT(&s.observed.View) {
+			if s.observe(v) {
 				clear(exchanges)
-				s.observed = &v
-				s.transport.retireAbsent(v.Members)
-				if s.m != nil {
-					s.m.abort(ErrUnavailable)
-					s.m = nil
-				}
 			}
 		case <-tick.C:
 			retry = true

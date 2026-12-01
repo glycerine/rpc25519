@@ -40,7 +40,17 @@ func mustTx(t *testing.T, s *Service, tx Transaction) Result {
 	}
 	return res
 }
-func TestNoHealPartition(t *testing.T) {
+func TestNoHealPartition(t *testing.T) { noHealPartition(t) }
+
+// The same partition with RAM-only replicas. The R-INV that only one
+// survivor installed exists in that survivor's memory and nowhere else; the
+// recovered view must still contain it.
+func TestNoHealPartitionRAM(t *testing.T) {
+	useRAMOnly(t)
+	noHealPartition(t)
+}
+
+func noHealPartition(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	synctest.Test(t, func(t *testing.T) {
 		rpc.PrepareForSimnet(73, true)
@@ -216,6 +226,87 @@ func TestSimnetSchedules(t *testing.T) {
 		seed := int64(first + i)
 		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) { runSchedule(t, seed, steps) })
 	}
+}
+
+// TestSimnetSchedulesRAM runs the fault schedules, including the member
+// replacement, with RAM-only replicas. SCEN_BATCH_RAM sets how many seeds.
+func TestSimnetSchedulesRAM(t *testing.T) {
+	useRAMOnly(t)
+	first := setting(t, "SCEN0", 1, 0)
+	count := setting(t, "SCEN_BATCH_RAM", 3, 1)
+	steps := setting(t, "ZEUSDB_SIMNET_STEPS", 24, 3)
+	for i := range count {
+		seed := int64(first + i)
+		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) { runSchedule(t, seed, steps) })
+	}
+}
+
+// A RAM-only replica must not create or open a database, even when the
+// member is configured for disk and a data directory is named.
+func TestRAMOnlyOpensNoStore(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "zeus")
+	t.Setenv("ZEUSDB_DATA_DIR", dir)
+	useRAMOnly(t)
+	synctest.Test(t, func(t *testing.T) {
+		clus, _, _, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 819)
+		defer clus.Close()
+		cfg := *clus.Cfg
+		cfg.NoDisk = false
+		cfg.DataDir = filepath.Join(base, "tube-a")
+		a, stop := startMember(t, cfg, "a")
+		defer stop()
+		waitRoster(t, a, 1)
+		mustTx(t, a, Transaction{txPut("k", "in memory"), txPut("other", "too")})
+		got := mustTx(t, a, Transaction{txGet("k")})
+		if !matchesPayload(got.Before[0], word("in memory")) {
+			t.Fatal(got)
+		}
+		if a.disk != nil || a.ram == nil {
+			t.Fatal("a RAM-only replica opened a store")
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a RAM-only replica touched its data directory %s: %v", dir, err)
+		}
+	})
+}
+
+// When every RAM-only member of the last activated view is gone, so is the
+// data. A new member must not conclude that from silence and start the
+// tablespace empty: it stays closed, as a disk replica would with no witness.
+func TestRAMOnlyTotalLossStaysClosed(t *testing.T) {
+	useRAMOnly(t)
+	synctest.Test(t, func(t *testing.T) {
+		clus, _, _, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 819)
+		defer clus.Close()
+		a, stop := startMember(t, *clus.Cfg, "a")
+		waitRoster(t, a, 1)
+		mustTx(t, a, Transaction{txPut("k", "only copy")})
+		stop()
+
+		b, stopB := startMember(t, *clus.Cfg, "b")
+		defer stopB()
+		deadline := time.Now().Add(30 * time.Second)
+		var reason error
+		for time.Now().Before(deadline) {
+			active := false
+			if err := b.onLoop(t.Context(), func() { active, reason = b.m != nil, b.activationErr }); err != nil {
+				t.Fatal(err)
+			}
+			if active {
+				t.Fatal("a new member activated a view although every copy of the previous view is gone")
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if reason == nil {
+			t.Fatal("the member is closed without saying why")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := b.Transact(ctx, Transaction{txGet("k")}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("read on the closed tablespace: %v", err)
+		}
+	})
 }
 func logPeers(t *testing.T, peers []*Service) {
 	t.Helper()

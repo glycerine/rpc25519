@@ -189,17 +189,18 @@ func recoverCut(base map[string]*Value, witnesses []Snapshot) (map[string]*Value
 
 // witness runs on the local protocol loop. A fresh disk is authoritative
 // only for a source roster that actually included its owning incarnation.
-// full asks for the record image as well; see replicaStore.snapshot.
+// full asks for the record image as well; see replicaStore.snapshot. A
+// RAM-only replica answers from its deposed machine by the same rules.
 func (s *Service) witness(source Roster, full bool) (Snapshot, error) {
 	if s.observed == nil || !s.observed.View.VersionGT(&source.View) || s.fatal() != nil {
 		return Snapshot{}, ErrUnavailable
 	}
-	v := s.disk.view
+	v := s.header()
 	if v.Owner != "" && v.Roster.View.VersionEqual(&source.View) {
 		if !maps.Equal(v.Roster.Members, source.Members) {
 			return Snapshot{}, errors.New("old ZeusDB roster mismatch")
 		}
-		return s.disk.snapshot(full)
+		return s.image(full)
 	}
 	if v.Owner != "" && v.Roster.View.VersionGT(&source.View) {
 		return Snapshot{}, ErrUnavailable
@@ -217,7 +218,7 @@ func (s *Service) reconcile(ctx context.Context) error {
 	if err := s.onLoop(ctx, func() {
 		if s.observed != nil && s.observed.Members[s.id] != "" && (s.m == nil || !s.m.roster.View.VersionEqual(&s.observed.View)) {
 			target = *s.observed
-			saved = s.disk.view
+			saved = s.header()
 		}
 	}); err != nil || len(target.Members) == 0 {
 		return err
@@ -303,7 +304,7 @@ func (s *Service) reconcile(ctx context.Context) error {
 		if s.observed == nil || !next.Roster.View.VersionEqual(&s.observed.View) || s.m != nil && s.m.roster.View.VersionEqual(&next.Roster.View) {
 			return
 		}
-		if err := s.disk.install(s.id, next); err != nil {
+		if err := s.adopt(next); err != nil {
 			s.storageErr = err
 			return
 		}

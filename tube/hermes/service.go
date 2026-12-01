@@ -29,8 +29,32 @@ type Service struct {
 // bootstrap an old checkpoint and forget updates it has already ACKed.
 var attachedMembers sync.Map // *tube.RMember -> struct{}
 
-func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service, error) {
-	if m == nil || retry <= 0 {
+// ConfigHermes configures the Hermes data plane of one replica. Everything
+// about Tube membership, networking and clocks comes from the RMember.
+type ConfigHermes struct {
+	// Retry is how often the replica replays stalled invalidations, rereads
+	// the activation record while a handoff is due, and forwards a waiting
+	// client call to other members. It must be positive.
+	Retry time.Duration
+
+	// RAM_only keeps the data plane in memory. No YogaDB store is opened, so
+	// an acceptance is acknowledged without being written anywhere and a
+	// process that stops takes its copy with it. Durability then rests on
+	// replication alone, as in the published Hermes evaluation: an update is
+	// in every member's memory before it is acknowledged to a client, and a
+	// view change takes its checkpoint from a surviving member. Data is lost
+	// if every member of a view stops before the next view is activated, and
+	// the tablespace then stays closed (a new member waits for a donor that
+	// cannot answer) until its activation table in Tube is removed.
+	// It is meant for comparing throughput against memory-only systems.
+	RAM_only bool
+}
+
+// Attach binds a Hermes replica to a started RMember. The replica is
+// persistent unless cfg.RAM_only is set; HERMES_DATA_DIR and the RMember's
+// DataDir choose where.
+func Attach(ctx context.Context, m *tube.RMember, cfg ConfigHermes) (*Service, error) {
+	if m == nil || cfg.Retry <= 0 {
 		return nil, errors.New("invalid Hermes service configuration")
 	}
 	select {
@@ -50,15 +74,17 @@ func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service
 	if _, exists := attachedMembers.LoadOrStore(m, struct{}{}); exists {
 		return nil, errors.New("a Hermes replica already owns this Tube incarnation")
 	}
-	path, err := dataPath(m)
-	if err == nil {
-		err = r.openStore(path, m.Cfg.ClusterID, m.TableSpace, m.Cfg.NoDisk)
+	if !cfg.RAM_only {
+		path, err := dataPath(m)
+		if err == nil {
+			err = r.openStore(path, m.Cfg.ClusterID, m.TableSpace, m.Cfg.NoDisk)
+		}
+		if err != nil {
+			attachedMembers.Delete(m)
+			return nil, err
+		}
 	}
-	if err != nil {
-		attachedMembers.Delete(m)
-		return nil, err
-	}
-	s := &Service{replica: r, member: m, store: newTubeStore(m), period: retry}
+	s := &Service{replica: r, member: m, store: newTubeStore(m), period: cfg.Retry}
 	tr, err := startCircuitPeer(s)
 	if err != nil {
 		r.stop()

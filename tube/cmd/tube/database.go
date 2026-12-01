@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
+	"strconv"
 	"time"
 
 	"github.com/glycerine/rpc25519/tube"
@@ -47,12 +49,17 @@ func runDatabase(ctx context.Context, name string, cfg tube.TubeConfig, report f
 	}
 
 	var svc interface{ Run(context.Context) error }
-	var err error
 	const retry = 150 * time.Millisecond
+	// HERMES_RAM_ONLY and ZEUSDB_RAM_ONLY run the data plane without its
+	// YogaDB store, for comparison with memory-only systems.
+	ramOnly, err := boolEnv(map[string]string{"zeus": "ZEUSDB_RAM_ONLY", "hermes": "HERMES_RAM_ONLY"}[name])
+	if err != nil {
+		return err
+	}
 	if name == "zeus" {
-		svc, err = zeusdb.Attach(ctx, m, retry)
+		svc, err = zeusdb.Attach(ctx, m, zeusdb.ConfigZeus{Retry: retry, RAM_only: ramOnly})
 	} else {
-		svc, err = hermes.Attach(ctx, m, retry)
+		svc, err = hermes.Attach(ctx, m, hermes.ConfigHermes{Retry: retry, RAM_only: ramOnly})
 	}
 	if err != nil {
 		return err
@@ -61,4 +68,17 @@ func runDatabase(ctx context.Context, name string, cfg tube.TubeConfig, report f
 	report(true)
 	defer report(false)
 	return svc.Run(ctx)
+}
+
+// boolEnv reads an optional boolean environment variable. Unset is false.
+func boolEnv(name string) (bool, error) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return false, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s=%q is not a boolean", name, raw)
+	}
+	return v, nil
 }

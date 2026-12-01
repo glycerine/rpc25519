@@ -5,6 +5,7 @@ package hermes
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
@@ -154,7 +155,86 @@ func checkCircuitReconnect(t *testing.T, clus *tube.TubeCluster, src, dst *Servi
 	}
 }
 
-func TestTubeMembershipAndActivation(t *testing.T) {
+func TestTubeMembershipAndActivation(t *testing.T) { membershipAndActivation(t) }
+
+// The same joins, partition, czar loss and Raft leader failover with RAM-only
+// replicas. Every handoff takes its checkpoint from a surviving member's
+// memory; nothing is read from or written to YogaDB.
+func TestTubeMembershipAndActivationRAM(t *testing.T) {
+	useRAMOnly(t)
+	membershipAndActivation(t)
+}
+
+// A RAM-only replica must not create or open a database, even when the
+// member is configured for disk and a data directory is named.
+func TestRAMOnlyOpensNoStore(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "hermes")
+	t.Setenv("HERMES_DATA_DIR", dir)
+	useRAMOnly(t)
+	synctest.Test(t, func(t *testing.T) {
+		clus, _, _, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
+		defer clus.Close()
+		cfg := *clus.Cfg
+		cfg.NoDisk = false
+		cfg.DataDir = filepath.Join(base, "member")
+		s, stop := startMemberWithConfig(t, cfg, "ram")
+		defer stop()
+		waitInstalled(t, s, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if _, err := s.Do(ctx, Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("in memory")}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Do(ctx, Request{Key: "k"})
+		if err != nil || got.Before == nil || string(got.Before.Value) != "in memory" {
+			t.Fatalf("read %+v, %v", got.Before, err)
+		}
+		if s.replica.disk != nil {
+			t.Fatal("a RAM-only replica opened a store")
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a RAM-only replica touched its data directory %s: %v", dir, err)
+		}
+	})
+}
+
+// When every RAM-only member of the last activated view is gone, so is the
+// data. A new member must not conclude that from silence and start the
+// tablespace empty: it stays closed, as a disk replica would with no donor.
+func TestRAMOnlyTotalLossStaysClosed(t *testing.T) {
+	useRAMOnly(t)
+	synctest.Test(t, func(t *testing.T) {
+		clus, _, _, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
+		defer clus.Close()
+		a, stop := startMember(t, clus, "member-a")
+		waitInstalled(t, a, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		if _, err := a.Do(ctx, Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("only copy")}); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		stop()
+
+		b, stopB := startMember(t, clus, "member-b")
+		defer stopB()
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			b.replica.mu.Lock()
+			installed := b.replica.data != nil
+			b.replica.mu.Unlock()
+			if installed {
+				t.Fatal("a new member activated a view although every copy of the previous view is gone")
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if err := b.replica.reconcile(t.Context(), b.store, b.transport.Snapshot); err == nil {
+			t.Fatal("handoff reported success with no donor")
+		}
+	})
+}
+
+func membershipAndActivation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clus, _, leader, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
 		defer clus.Close()
@@ -169,7 +249,7 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 			return got
 		}
 		a, stopA := startMember(t, clus, "member-a")
-		if _, err := Attach(t.Context(), a.member, a.period); err == nil {
+		if _, err := Attach(t.Context(), a.member, ConfigHermes{Retry: a.period}); err == nil {
 			t.Fatal("attached two replicas to one incarnation")
 		}
 		defer stopA()

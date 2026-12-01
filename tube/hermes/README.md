@@ -97,6 +97,8 @@ YogaDB keeps one native value row and one metadata row per updated key. The meta
 
 Hermes reads one disk layout, one checkpoint format and one circuit format. The readers for the earlier command-log layouts were removed on 1 December 2026. A database, activation record or peer from before that is rejected, so start such a tablespace afresh.
 
+`ConfigHermes.RAM_only` runs a replica with no YogaDB store at all. An acceptance is then acknowledged without being written anywhere, and a process that stops takes its copy with it. Durability rests on replication alone, as in the published Hermes evaluation: every member holds an update in memory before any client is told it succeeded, and a view change takes its checkpoint from a surviving member's memory. Data is lost if every member of a view stops before the next view is activated, and the tablespace then stays closed: a new member cannot tell lost copies from unreachable ones, so it waits for a donor that will never answer. Recover by deleting the `hermes-view-<SHA-256 of the tablespace>` table in Tube or by using a new tablespace. The mode exists to compare throughput with memory-only systems (`BenchmarkTransactionsRAM`); the `hermes` and `tube` commands select it with `HERMES_RAM_ONLY=1`. `RAM_only` is a different thing from Tube's `NoDisk`, under which Hermes still runs YogaDB, on an in-memory filesystem.
+
 On restart, the fresh RMember can use its predecessor's exclusively owned database as a sealed donor after the lease barrier. Tube selects the next checkpoint and roster before the replica serves reads or writes. Recovery relies on the original up-to-date replica directories and Tube's activation record.
 
 From `tube/hermes`, run long fault campaigns with the ordinary Go test harness. This example gives each of five clients 1,000 operations in each scenario.
@@ -110,7 +112,7 @@ SCEN0=101 SCEN_BATCH=4 HERMES_SIMNET_STEPS=5000 \
 
 For the proof checks, set `TLA2TOOLS_JAR` and run `./proof/check.sh`. Run `go test -tags synctest -race .` for the regression suite. The optional Go fuzz target `FuzzSimnetFaultSchedule` uses 25 client operations for short smoke runs.
 
-Start one `tube.NewRMember(tablespace, cfg)` per replica, call `hermes.Attach(ctx, member, retryInterval)`, then run `Service.Run`. Submit requests with `Service.Do`. Each restart needs a fresh RMember. An uncontended read returns locally. Invalidations, direct O3 acknowledgments and validations are one-way Greenpack fragments on reusable rpc25519 circuits. Forwarded requests and donor snapshots correlate replies on the requesting circuit.
+Start one `tube.NewRMember(tablespace, cfg)` per replica, call `hermes.Attach(ctx, member, hermes.ConfigHermes{Retry: retryInterval})`, then run `Service.Run`. Submit requests with `Service.Do`. Each restart needs a fresh RMember. An uncontended read returns locally. Invalidations, direct O3 acknowledgments and validations are one-way Greenpack fragments on reusable rpc25519 circuits. Forwarded requests and donor snapshots correlate replies on the requesting circuit.
 
 `Service.Run` owns the membership upcalls. Client calls, incoming circuit readers and the retry timer can run concurrently. They take `Replica.mu` to apply one local transition at a time. The rpc25519 transport also has a send loop for each connection. When two callers discover the same missing route, a per-destination channel lets one dial and publish it. The waiting caller rechecks the route. A send on an established circuit bypasses this gate.
 

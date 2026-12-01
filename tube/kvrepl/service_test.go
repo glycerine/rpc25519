@@ -38,9 +38,9 @@ func TestRunningDatabases(t *testing.T) {
 				var svc interface{ Run(context.Context) error }
 				var err error
 				if db == dbclient.Zeus {
-					svc, err = zeusdb.Attach(ctx, m, 100*time.Millisecond)
+					svc, err = zeusdb.Attach(ctx, m, zeusdb.ConfigZeus{Retry: 100 * time.Millisecond})
 				} else {
-					svc, err = hermes.Attach(ctx, m, 100*time.Millisecond)
+					svc, err = hermes.Attach(ctx, m, hermes.ConfigHermes{Retry: 100 * time.Millisecond})
 				}
 				if err != nil {
 					t.Fatal(err)

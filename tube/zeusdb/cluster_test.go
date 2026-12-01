@@ -11,6 +11,18 @@ import (
 	"github.com/glycerine/rpc25519/tube"
 )
 
+// ramOnlyForTest makes every member started through startMemberWithConfig a
+// RAM-only replica, so that a whole harness can be rerun without YogaDB.
+// These harnesses do not run in parallel.
+var ramOnlyForTest bool
+
+func useRAMOnly(t testing.TB) {
+	t.Helper()
+	prior := ramOnlyForTest
+	ramOnlyForTest = true
+	t.Cleanup(func() { ramOnlyForTest = prior })
+}
+
 func startMemberWithConfig(t testing.TB, cfg tube.TubeConfig, name string, period time.Duration) (*Service, func()) {
 	t.Helper()
 	cfg.MyName = name
@@ -22,7 +34,7 @@ func startMemberWithConfig(t testing.TB, cfg tube.TubeConfig, name string, perio
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	s, err := Attach(ctx, m, period)
+	s, err := Attach(ctx, m, ConfigZeus{Retry: period, RAM_only: ramOnlyForTest})
 	if err != nil {
 		cancel()
 		m.Czar.Halt.RequestStop()

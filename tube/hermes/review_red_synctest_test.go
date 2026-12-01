@@ -34,7 +34,7 @@ func startMemberSplit(t *testing.T, clus *tube.TubeCluster, name string) (s *Ser
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s, err := Attach(ctx, m, 150*time.Millisecond)
+	s, err := Attach(ctx, m, ConfigHermes{Retry: 150 * time.Millisecond})
 	if err != nil {
 		cancel()
 		m.Czar.Halt.RequestStop()

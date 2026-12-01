@@ -1,10 +1,12 @@
 package zeusdb
 
 import (
+	"cmp"
 	"errors"
 	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/glycerine/rpc25519/tube"
 )
@@ -122,6 +124,29 @@ func newMachine(id string, cp Checkpoint, disk *replicaStore, leased func() bool
 		m.clock = max(m.clock, value.Hlc)
 	}
 	return m
+}
+
+// image is what replicaStore.snapshot would read back from this machine's
+// disk: every accepted record, the last accepted sequence of each origin,
+// the accepted slots not yet validated, and the accepted clock. A RAM-only
+// replica serves it once the machine has been deposed.
+func (m *machine) image(full bool) Snapshot {
+	snap := Snapshot{Available: true, Clock: m.clock, Seen: maps.Clone(m.seen)}
+	for _, slots := range m.journal {
+		for _, s := range slots {
+			snap.Pending = append(snap.Pending, s)
+		}
+	}
+	slices.SortFunc(snap.Pending, func(a, b Slot) int {
+		if a.Origin != b.Origin {
+			return strings.Compare(a.Origin, b.Origin)
+		}
+		return cmp.Compare(a.Seq, b.Seq)
+	})
+	if full {
+		snap.Keys = maps.Clone(m.keys)
+	}
+	return snap
 }
 func (m *machine) owns(id string, keys []string) bool {
 	for _, k := range keys {

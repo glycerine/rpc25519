@@ -46,6 +46,21 @@ func TestSimnetFaultSchedules(t *testing.T) {
 	}
 }
 
+// TestSimnetFaultSchedulesRAM runs the fault schedules, including the member
+// replacement, with RAM-only replicas. SCEN_BATCH_RAM sets how many seeds.
+func TestSimnetFaultSchedulesRAM(t *testing.T) {
+	useRAMOnly(t)
+	first := positiveEnv(t, "SCEN0", 1, 0)
+	count := positiveEnv(t, "SCEN_BATCH_RAM", 2, 1)
+	steps := positiveEnv(t, "HERMES_SIMNET_STEPS", 25, 5)
+	for i := range count {
+		seed := int64(first + i)
+		t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
+			runSimnetSeed(t, seed, steps)
+		})
+	}
+}
+
 func FuzzSimnetFaultSchedule(f *testing.F) {
 	for _, seed := range []int64{3, -102, 89} {
 		f.Add(seed)

@@ -282,6 +282,7 @@ func (m *reviewStore) Publish(_ context.Context, revision int64, cp Checkpoint) 
 		return errors.New("stale manifest revision")
 	}
 	m.published = &cp
+	m.cp, m.revision = cp, revision+1
 	return nil
 }
 
