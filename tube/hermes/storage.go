@@ -82,23 +82,29 @@ func (d *replicaStore) detach() {
 }
 
 func dataPath(m *tube.RMember) (string, error) {
-	name := fmt.Sprintf("hermes-%x.yogadb", sha256.Sum256([]byte(m.TableSpace)))
-	if m.Cfg.NoDisk {
+	return storePath(m.TableSpace, m.Cfg, m.TubeClient().GetKVStorePath())
+}
+
+// storePath is where the node configured by cfg keeps the Hermes store of
+// tableSpace; tubePath is its Tube store, which it must not overlap.
+func storePath(tableSpace string, cfg *tube.TubeConfig, tubePath string) (string, error) {
+	name := fmt.Sprintf("hermes-%x.yogadb", sha256.Sum256([]byte(tableSpace)))
+	if cfg.NoDisk {
 		return name, nil // Each YogaDB handle gets its own in-memory filesystem.
 	}
 	path := os.Getenv("HERMES_DATA_DIR")
 	if path == "" {
-		base := m.Cfg.DataDir
+		base := cfg.DataDir
 		if base == "" {
 			dir, err := tube.GetServerDataDir()
 			if err != nil {
 				return "", err
 			}
-			base = filepath.Join(dir, m.Cfg.ClusterID)
+			base = filepath.Join(dir, cfg.ClusterID)
 		}
 		path = filepath.Join(base, name)
 	}
-	return separateDataDir(path, m.TubeClient().GetKVStorePath())
+	return separateDataDir(path, tubePath)
 }
 
 // Resolve existing symlinks even when the database directory is still absent.

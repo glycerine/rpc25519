@@ -840,6 +840,50 @@ func (s *Czar) shortRMemberSummary() (r string) {
 	return
 }
 
+// PeekMembers returns the members of tableSpace as its czar last recorded
+// them, to a node that is not a member and does not become one by asking.
+// It returns nil if the tablespace has never had a czar.
+//
+// A member learns the roster from the czar's answers to its pings, and a
+// ping is what makes it a member. A node that wants to prepare before it
+// joins (see storesync's pre-copy) has no such answers. It reads the list
+// that the czar writes to the czar key with every renewal of its lease. As
+// the RMember comment says of that list, it is not authoritative: it can be
+// a renewal behind, and after the czar's lease has run out it can name
+// members that are gone. It is good for finding members to talk to, and
+// those answer for themselves.
+//
+// cli is a started Tube client, such as NewTubeNode and InitAndStart give.
+func PeekMembers(ctx context.Context, cli *TubeNode, tableSpace string) (*ReliableMembershipList, error) {
+	ctx5, canc := context.WithTimeout(ctx, 5*time.Second)
+	defer canc()
+	_, _, _, reallyLeader, _, err := cli.HelperFindLeader(ctx5, &cli.cfg, "", false, KEEP_CKT_ONLY_IF_LEADER)
+	if err != nil {
+		return nil, err
+	}
+	if !reallyLeader {
+		return nil, fmt.Errorf("no Tube leader found to read the members of %q from", tableSpace)
+	}
+	tkt, err := cli.Read(ctx5, Key(tableSpace), Key("czar"), 2*time.Second, nil)
+	if err != nil {
+		if err == ErrKeyNotFound || err.Error() == ErrKeyNotFound.Error() {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if tkt == nil {
+		return nil, fmt.Errorf("no answer reading the czar key of %q", tableSpace)
+	}
+	if tkt.Vtype != ReliableMembershipListType || len(tkt.Val) == 0 {
+		return nil, nil
+	}
+	list := &ReliableMembershipList{}
+	if _, err = list.UnmarshalMsg(tkt.Val); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
 //msgp:ignore RMember
 
 // RMember provies a ReliableMembership service with these goals:

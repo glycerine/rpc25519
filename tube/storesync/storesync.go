@@ -17,7 +17,6 @@ package storesync
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -194,27 +193,21 @@ const stagingMark, previousMark = ".sync-", ".prev-"
 // only what differs from the store is sent. dir is not changed by a push
 // into the staging directory: jsync writes a new file and renames it over
 // the old name; it does not write in place.
+//
+// If the node pre-copied a member's directory before it joined (precopy.go),
+// the staging directory starts as the pre-copy instead: that is the newer of
+// the two, and what the push then sends is what changed since.
 func Stage(dir string) (string, error) {
 	dir = filepath.Clean(dir)
 	staging := dir + stagingMark + rpc.NewCryRandSuffix()
 	if err := os.Mkdir(staging, 0700); err != nil {
 		return "", err
 	}
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil || rel == "." {
-			return err
-		}
-		to := filepath.Join(staging, rel)
-		if d.IsDir() {
-			return os.Mkdir(to, 0700)
-		}
-		return stageFile(path, to)
-	})
-	if err != nil {
+	basis := dir
+	if pre := precopyBasis(dir); pre != "" {
+		basis = pre
+	}
+	if err := linkTree(basis, staging); err != nil {
 		os.RemoveAll(staging)
 		return "", err
 	}
@@ -222,7 +215,8 @@ func Stage(dir string) (string, error) {
 }
 
 // Commit makes staging, which a completed push has turned into the giver's
-// directory, the store at dir, and removes what dir held.
+// directory, the store at dir, and removes what dir held and the pre-copy,
+// which has served.
 func Commit(dir, staging string) error {
 	dir = filepath.Clean(dir)
 	previous := dir + previousMark + rpc.NewCryRandSuffix()
@@ -233,7 +227,10 @@ func Commit(dir, staging string) error {
 		_ = os.Rename(previous, dir)
 		return err
 	}
-	return os.RemoveAll(previous)
+	if err := os.RemoveAll(previous); err != nil {
+		return err
+	}
+	return DropPrecopy(dir)
 }
 
 // Discard removes a staging directory whose push did not complete, and what
@@ -251,8 +248,10 @@ func Discard(staging string) {
 }
 
 // Clean runs before a store at dir is opened. It removes what an earlier
-// process left beside it: staging directories, and, if that process stopped
-// in the middle of Commit, it puts the previous store back.
+// process left beside it: staging directories, snapshots made for pre-copies
+// that it was giving, and, if that process stopped in the middle of Commit,
+// it puts the previous store back. A pre-copy is left: the node made it to
+// join with.
 func Clean(dir string) error {
 	dir = filepath.Clean(dir)
 	siblings, err := filepath.Glob(dir + ".*")
@@ -270,7 +269,8 @@ func Clean(dir string) error {
 		}
 	}
 	for _, path := range siblings {
-		if strings.HasPrefix(path, dir+stagingMark) || strings.HasPrefix(path, dir+previousMark) {
+		if strings.HasPrefix(path, dir+stagingMark) || strings.HasPrefix(path, dir+previousMark) ||
+			strings.HasPrefix(path, dir+snapshotMark) {
 			if _, err := os.Stat(path); err == nil {
 				if err := os.RemoveAll(path); err != nil {
 					return err

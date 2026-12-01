@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/glycerine/rpc25519/tube"
+	"github.com/glycerine/rpc25519/tube/storesync"
 	"github.com/glycerine/rpc25519/tube/zeusdb"
 )
 
@@ -36,6 +37,7 @@ func main() {
 }
 
 func run(ctx context.Context, configPath string) error {
+	const tableSpace = "zeusdb"
 	cfg, err := tube.LoadTubeClientConfig("zeus", configPath)
 	if err != nil {
 		return err
@@ -43,14 +45,6 @@ func run(ctx context.Context, configPath string) error {
 	if cfg.ClockDriftBound <= 0 {
 		cfg.ClockDriftBound = 500 * time.Millisecond
 	}
-
-	member := tube.NewRMember("zeusdb", cfg)
-	member.Start()
-	<-member.Ready.Chan
-	defer func() {
-		member.Czar.Halt.RequestStop()
-		<-member.Czar.Halt.Done.Chan
-	}()
 
 	// ZEUSDB_RAM_ONLY runs the data plane without its YogaDB store, for
 	// comparison with memory-only systems.
@@ -60,6 +54,44 @@ func run(ctx context.Context, configPath string) error {
 			return fmt.Errorf("ZEUSDB_RAM_ONLY=%q is not a boolean", raw)
 		}
 	}
+
+	// A node that will have to be given the store copies a member's store
+	// directory before it joins, while it is outside the roster and the
+	// tablespace serves (zeusdb/precopy.go). The view change that admits it
+	// then sends only what changed since. Without the pre-copy the node
+	// still joins correctly; the tablespace is closed for the whole copy.
+	// ZEUSDB_NO_PRECOPY=true joins without it.
+	skip := false
+	if raw := os.Getenv("ZEUSDB_NO_PRECOPY"); raw != "" {
+		if skip, err = strconv.ParseBool(raw); err != nil {
+			return fmt.Errorf("ZEUSDB_NO_PRECOPY=%q is not a boolean", raw)
+		}
+	}
+	if !zcfg.RAM_only && !skip {
+		stats, err := zeusdb.Precopy(ctx, tableSpace, cfg, storesync.PrecopyConfig{})
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err != nil:
+			log.Printf("ZeusDB pre-copy did not complete; joining without it: %v", err)
+		case stats.Skipped != "":
+			log.Printf("ZeusDB joins without a pre-copy: %s", stats.Skipped)
+		default:
+			for i, r := range stats.Rounds {
+				log.Printf("ZeusDB pre-copy round %d: %d bytes from %s in %v; its database was closed for %v (%d of %d files cloned)",
+					i+1, r.Sent, r.From, r.Took, r.Snapshot.Paused, r.Snapshot.Cloned, r.Snapshot.Files)
+			}
+		}
+	}
+
+	member := tube.NewRMember(tableSpace, cfg)
+	member.Start()
+	<-member.Ready.Chan
+	defer func() {
+		member.Czar.Halt.RequestStop()
+		<-member.Czar.Halt.Done.Chan
+	}()
+
 	service, err := zeusdb.Attach(ctx, member, zcfg)
 	if err != nil {
 		return err

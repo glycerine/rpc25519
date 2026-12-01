@@ -117,6 +117,12 @@ func Attach(ctx context.Context, m *tube.RMember, cfg ConfigHermes) (*Service, e
 		if err = storesync.Listen(m.TubeClient().Srv, syncServicePrefix+r.id, &s.gate); err != nil {
 			tr.close()
 		}
+		// And the giving side of pre-copy, for nodes that are about to join.
+		if err == nil {
+			if err = s.servePrecopy(tr.local.BaseServerName); err != nil {
+				tr.close()
+			}
+		}
 	}
 	if err != nil {
 		r.stop()
@@ -181,7 +187,9 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	loop(func(ctx context.Context) { s.emit(s.replica.Tick()) })
 	net := recovery{ask: s.transport.report, pull: s.transport.image}
+	var precopyBeside string // the store directory, until a view is installed
 	if d := s.replica.disk; d != nil && d.onDisk() {
+		precopyBeside = d.path
 		net.sync = s.transport.syncDir
 		net.expect = func(id string) {
 			if id != "" {
@@ -195,6 +203,13 @@ func (s *Service) Run(ctx context.Context) error {
 		// the view's barrier. Per call deadlines let a member that does not
 		// answer yield to the next.
 		s.activation.Store(errorBox{s.replica.reconcile(ctx, net)})
+		if precopyBeside != "" && s.replica.installed() {
+			// A pre-copy made to join with has served, or was not needed.
+			// It is as large as the store.
+			if storesync.DropPrecopy(precopyBeside) == nil {
+				precopyBeside = ""
+			}
+		}
 		v, ids := s.replica.unheard()
 		for _, id := range ids {
 			if s.transport.hello(ctx, id, v.Routes[id], v.View) {

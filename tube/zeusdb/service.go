@@ -50,6 +50,9 @@ type Service struct {
 	taking   *Report
 	gate     storesync.Gate
 	lastSync syncStats
+	// lastSnapshot is what the last pre-copy this replica gave cost it
+	// (precopy.go).
+	lastSnapshot storesync.SnapshotStats
 }
 
 // ConfigZeus configures the ZeusDB data plane of one replica. Everything
@@ -181,7 +184,13 @@ func Attach(ctx context.Context, m *tube.RMember, cfg ConfigZeus) (*Service, err
 	}
 	s.ask, s.pull = s.transport.report, s.transport.image
 	if s.disk != nil && s.disk.onDisk() {
-		if err := s.startDirSync(); err != nil {
+		// The taking side of directory sync, and the giving side of
+		// pre-copy for nodes that are about to join.
+		err := s.startDirSync()
+		if err == nil {
+			err = s.servePrecopy()
+		}
+		if err != nil {
 			s.transport.close()
 			s.closeStore()
 			attached.Delete(m)
@@ -254,13 +263,26 @@ func (s *Service) Run(ctx context.Context) error {
 		defer workers.Done()
 		tick := time.NewTicker(s.period)
 		defer tick.Stop()
+		precopyDropped := false
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
 				err := s.reconcile(ctx)
-				_ = s.onLoop(ctx, func() { s.activationErr = err })
+				var served string
+				_ = s.onLoop(ctx, func() {
+					s.activationErr = err
+					if s.m != nil && !precopyDropped && s.disk != nil && s.disk.onDisk() {
+						served = s.disk.path
+					}
+				})
+				// A pre-copy made to join with has served, or was not
+				// needed, once a view is installed. It is as large as the
+				// store.
+				if served != "" && storesync.DropPrecopy(served) == nil {
+					precopyDropped = true
+				}
 			}
 		}
 	}()

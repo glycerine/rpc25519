@@ -36,10 +36,13 @@ const syncServicePrefix = "hermes-jsync-"
 // crossed the network.
 type dirSyncFunc func(ctx context.Context, id, addr string, view tube.RMVersionTuple, dir string) (int64, error)
 
-// syncStats describes the last directory this replica took.
+// syncStats describes the last directory this replica took. precopied says
+// the push started from a pre-copy that the node made before it joined
+// (precopy.go), and not from the store it had.
 type syncStats struct {
-	from  string
-	bytes int64
+	from      string
+	bytes     int64
+	precopied bool
 }
 
 // beginGive closes this replica's database for a push of its directory to
@@ -94,7 +97,10 @@ func (r *Replica) takeDir(ctx context.Context, target Roster, plan Plan, mine Re
 	// the staging directory only once the giver has said the push is done.
 	var giver string
 	var sent int64
-	for _, id := range from {
+	// If this node pre-copied a member's directory before it joined, the
+	// staging directory starts as that, and that member is asked first.
+	precopied := storesync.PrecopyGiver(path) != ""
+	for _, id := range precopiedFirst(path, from) {
 		if id == r.id {
 			continue
 		}
@@ -132,7 +138,7 @@ func (r *Replica) takeDir(ctx context.Context, target Roster, plan Plan, mine Re
 	// This replica now holds what its giver held, read from disk. What it
 	// knew of its own earlier view went with the store it gave up.
 	r.data = nil
-	r.lastSync = syncStats{from: giver, bytes: sent}
+	r.lastSync = syncStats{from: giver, bytes: sent, precopied: precopied}
 	h := r.disk.view
 	if h.Owner == "" || target.Members[h.Owner] == "" || !h.Roster.View.VersionEqual(&target.View) {
 		return true, fmt.Errorf("the store directory given for view %s holds view %s", target.View.Short(), h.Roster.View.Short())

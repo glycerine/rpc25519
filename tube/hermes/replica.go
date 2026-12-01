@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/glycerine/rpc25519/tube"
+	"github.com/glycerine/rpc25519/tube/storesync"
 )
 
 func Bytes(v string) *Value { return &Value{Value: []byte(v)} }
@@ -302,6 +303,9 @@ type Replica struct {
 	giving   bool
 	taking   *Report
 	lastSync syncStats
+	// lastSnapshot is what the last pre-copy this replica gave cost it
+	// (precopy.go).
+	lastSnapshot storesync.SnapshotStats
 }
 
 func NewReplica(incarnation string, drift time.Duration, now func() time.Time) (*Replica, error) {

@@ -50,10 +50,13 @@ type syncReply struct {
 	Sent int64
 }
 
-// syncStats describes the last directory this replica took.
+// syncStats describes the last directory this replica took. precopied says
+// the push started from a pre-copy that the node made before it joined
+// (precopy.go), and not from the store it had.
 type syncStats struct {
-	from  string
-	bytes int64
+	from      string
+	bytes     int64
+	precopied bool
 }
 
 // startDirSync registers the taking side of jsync on this member's server.
@@ -137,7 +140,10 @@ func (s *Service) takeDir(ctx context.Context, target Roster, plan Plan, mine Re
 	// the staging directory only once the giver has said the push is done.
 	var from string
 	var sent int64
-	for _, id := range ids {
+	// If this node pre-copied a member's directory before it joined, the
+	// staging directory starts as that, and that member is asked first.
+	precopied := storesync.PrecopyGiver(path) != ""
+	for _, id := range precopiedFirst(path, ids) {
 		if id == s.id {
 			continue
 		}
@@ -172,7 +178,7 @@ func (s *Service) takeDir(ctx context.Context, target Roster, plan Plan, mine Re
 			return
 		}
 		s.sealed = nil // this replica's memory is of the store it gave up
-		s.lastSync = syncStats{from: from, bytes: sent}
+		s.lastSync = syncStats{from: from, bytes: sent, precopied: precopied}
 		adopted = s.adopt(target, plan)
 	}); lerr != nil {
 		disk.close() // the loop has ended

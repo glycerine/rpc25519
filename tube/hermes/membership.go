@@ -440,6 +440,13 @@ func memberIDs(v Roster) []string {
 	return ids
 }
 
+// installed reports whether this replica has installed a view.
+func (r *Replica) installed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.data != nil
+}
+
 func (r *Replica) target() Roster {
 	r.mu.Lock()
 	defer r.mu.Unlock()
