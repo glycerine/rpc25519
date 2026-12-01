@@ -315,3 +315,64 @@ func TestIndependentPipelinesAndLateGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestExchangeOnlyOnNewWorkOrRepair(t *testing.T) {
+	m := cluster("a", "b")[0]
+	var last exchangeMarks
+	if _, send := m.needsExchange("b", last, true); send {
+		t.Fatal("idle repair would send a packet")
+	}
+	submit(t, m, Transaction{txPut("x", "first")})
+	last, send := m.needsExchange("b", last, false)
+	if !send {
+		t.Fatal("new slot must start an exchange")
+	}
+	if _, send = m.needsExchange("b", last, false); send {
+		t.Fatal("unchanged work would trigger an immediate duplicate")
+	}
+	if _, send = m.needsExchange("b", last, true); !send {
+		t.Fatal("missing acknowledgement must allow repair")
+	}
+	submit(t, m, Transaction{txPut("y", "second")})
+	if _, send = m.needsExchange("b", last, false); !send {
+		t.Fatal("slot accepted during prior exchange must send immediately")
+	}
+}
+
+func TestNextOwnershipTicketDuringRelease(t *testing.T) {
+	m := cluster("a", "b", "c")[0]
+	old := Ticket{"b", 1, []string{"x"}}
+	other := Ticket{"c", 1, []string{"y"}}
+	next := Ticket{"b", 2, []string{"z"}}
+	m.grant = old
+	m.requests = []Ticket{old, other}
+	m.remember(next)
+	m.remember(old)
+	m.remember(next)
+	m.remember(Ticket{"b", 3, next.Keys})
+	if len(m.requests) != 2 || m.afterGrant.Origin != next.Origin || m.afterGrant.Seq != next.Seq {
+		t.Fatalf("unexpected queued requests %+v or deferred ticket %+v", m.requests, m.afterGrant)
+	}
+	m.mark, m.directive = phases, phases
+	m.peers["b"], m.peers["c"] = Packet{Reached: phases}, Packet{Reached: phases}
+	m.advanceDirectory()
+	if len(m.requests) != 2 || m.requests[0].Origin != other.Origin || m.requests[1].Origin != next.Origin ||
+		m.requests[1].Seq != next.Seq || m.afterGrant.Seq != 0 {
+		t.Fatalf("unexpected FIFO after release: %+v", m.requests)
+	}
+}
+
+func TestOwnedWriteWaitsForWindowWithoutHandoff(t *testing.T) {
+	ms := cluster("a", "b", "c")
+	a := ms[0]
+	for range window {
+		submit(t, a, Transaction{txPut("x", "initial")})
+	}
+	next := submit(t, a, Transaction{txPut("x", "next")})
+	if len(a.slots) != window || len(a.queue) != 1 || next.ticket != 0 || a.directive != 0 {
+		t.Fatalf("full window: slots=%d queued=%d ticket=%d directive=%d", len(a.slots), len(a.queue), next.ticket, a.directive)
+	}
+	if res := complete(t, ms, next); !res.Applied || !matchesPayload(res.Before[0], word("initial")) || a.directive != 0 {
+		t.Fatalf("queued write: result=%+v directive=%d", res, a.directive)
+	}
+}

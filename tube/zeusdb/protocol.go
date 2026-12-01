@@ -98,7 +98,7 @@ type machine struct {
 	slots                       []outstanding
 	queue                       []*call
 	nextTicket, mark, directive uint64
-	grant                       Ticket
+	grant, afterGrant           Ticket
 	requests                    []Ticket
 	completed                   map[string]uint64
 	disk                        *replicaStore
@@ -230,13 +230,12 @@ func (m *machine) remember(t Ticket) {
 		return
 	}
 	for _, waiting := range m.requests {
-		if waiting.Origin != t.Origin {
-			continue
-		}
-		// The requester can use its grant and issue its next ticket before
-		// the directory finishes releasing the old grant. Queue that next
-		// ticket now, while still allowing only one waiting ticket per origin.
-		if waiting.Seq >= t.Seq || waiting.Origin != m.grant.Origin || waiting.Seq != m.grant.Seq {
+		if waiting.Origin == t.Origin {
+			// A requester can use a grant before its release reaches everyone.
+			// Retain its next request for admission when the old one retires.
+			if m.grant.Origin == t.Origin && t.Seq > m.grant.Seq && m.afterGrant.Seq == 0 {
+				m.afterGrant = t
+			}
 			return
 		}
 	}
@@ -285,6 +284,8 @@ func (m *machine) advanceDirectory() {
 			m.completed[m.grant.Origin] = m.grant.Seq
 			m.requests = slices.Delete(m.requests, 0, 1)
 			m.grant = Ticket{}
+			m.remember(m.afterGrant)
+			m.afterGrant = Ticket{}
 		}
 		if len(m.requests) == 0 {
 			return
@@ -335,7 +336,11 @@ func (m *machine) progress() {
 		}
 		canRun := m.readable(c.keys)
 		if !c.readOnly {
-			canRun = len(m.slots) < window && m.owns(m.id, c.keys)
+			canRun = m.owns(m.id, c.keys)
+			if canRun && m.mark%phases == released && len(m.slots) >= window {
+				// Validation receipts free capacity at this owner.
+				break
+			}
 		}
 		if m.mark%phases != released || !canRun {
 			if m.nextTicket == math.MaxUint64 {
