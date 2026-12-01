@@ -12,7 +12,7 @@ import (
 	"fmt"
 	//"net/url"
 	"os"
-	//"strings"
+	"strings"
 	//"path/filepath"
 	//"sort"
 	"time"
@@ -249,6 +249,9 @@ if it comes to that.
 				insp.MC,
 				insp.ShadowReplicas,
 				insp.ResponderPeerURL)
+			if names := insp.LaunchedServerNames(); len(names) > 0 {
+				fmt.Printf("   servers launched: %s\n", strings.Join(names, ", "))
+			}
 		}
 	}
 	if len(contacted) == 1 {

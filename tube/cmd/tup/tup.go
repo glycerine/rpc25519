@@ -59,7 +59,7 @@ func main() {
 
 	// first connect, then run repl
 	dir := tube.GetConfigDir()
-	pathCfg := dir + "/" + "tup.default.config"
+	pathCfg := dir + "/" + tube.DefaultTupConfig
 	if fileExists(pathCfg) {
 		pp("using config file: '%v'", pathCfg)
 	} else {

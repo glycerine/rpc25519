@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -89,7 +90,7 @@ func launch(ctx context.Context, database, name string, args []string, in io.Rea
 	fs.SetOutput(diag)
 	addr := fs.String("addr", "", "connect to this database node's host:port instead of discovering it through Tube")
 	fs.Usage = func() {
-		fmt.Fprintf(diag, "Usage: %s [-addr host:port] [node.cfg]\nDefault: %s.default.cfg in the Tube config directory.\n", name, name)
+		fmt.Fprintf(diag, "Usage: %s [-addr host:port] [node.cfg]\nDefault: %s in the Tube config directory.\n", name, tube.DefaultTupConfig)
 		fs.PrintDefaults()
 		fmt.Fprint(diag, "\n", help(database))
 	}
@@ -99,12 +100,15 @@ func launch(ctx context.Context, database, name string, args []string, in io.Rea
 	if fs.NArg() > 1 {
 		return errors.New("expected at most one configuration file")
 	}
-	cfg, err := tube.LoadTubeClientConfig(name, fs.Arg(0))
+	path := fs.Arg(0)
+	cfg, err := tube.LoadTubeClientConfig(name, path)
 	if err != nil {
 		return err
 	}
 	target := *addr
-	if target == "" {
+	// A dial address in tup's config points to Tube. Discover the database's
+	// own listener unless -addr or a separate client config supplies it.
+	if target == "" && path != "" && filepath.Base(path) != tube.DefaultTupConfig {
 		target = cfg.RpcCfg.ClientDialToHostPort
 	}
 	var addresses []string

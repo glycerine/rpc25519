@@ -64,13 +64,17 @@ func copyFile(dst, src string) error {
 	return nil
 }
 
+// DefaultTupConfig is the cluster configuration shared by tup, hermup, and zup.
+const DefaultTupConfig = "tup.default.config"
+
 // LoadFromDiskTubeConfig reads the named client's .default.config file.
 func LoadFromDiskTubeConfig(configName string, quiet, useSimNet, isTest bool) (*TubeConfig, error) {
-	return loadTubeClientConfig(configName, "", ".default.config", quiet, useSimNet, isTest)
+	return loadTubeClientConfig(configName, "", configName+".default.config", quiet, useSimNet, isTest)
 }
 
 // LoadTubeClientConfig reads a production client's zlisp configuration. An
-// empty path selects <configName>.default.cfg in Tube's configuration directory.
+// empty path selects tup.default.config for hermup and zup, or
+// <configName>.default.cfg for other clients, in Tube's configuration directory.
 func LoadTubeClientConfig(configName, path string) (cfg *TubeConfig, err error) {
 	// Production config assertions report invalid settings by panicking. CLI
 	// callers need a diagnostic and exit status for those input errors.
@@ -88,13 +92,17 @@ func LoadTubeClientConfig(configName, path string) (cfg *TubeConfig, err error) 
 			}
 		}
 	}()
-	return loadTubeClientConfig(configName, path, ".default.cfg", false, false, false)
+	defaultFile := configName + ".default.cfg"
+	if configName == "hermup" || configName == "zup" {
+		defaultFile = DefaultTupConfig
+	}
+	return loadTubeClientConfig(configName, path, defaultFile, false, false, false)
 }
 
-func loadTubeClientConfig(configName, path, defaultSuffix string, quiet, useSimNet, isTest bool) (*TubeConfig, error) {
+func loadTubeClientConfig(configName, path, defaultFile string, quiet, useSimNet, isTest bool) (*TubeConfig, error) {
 	useDefault := path == ""
 	if useDefault {
-		path = filepath.Join(GetConfigDir(), configName+defaultSuffix)
+		path = filepath.Join(GetConfigDir(), defaultFile)
 	}
 	by, err := os.ReadFile(path)
 	if useDefault && os.IsNotExist(err) {

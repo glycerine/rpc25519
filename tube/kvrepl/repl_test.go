@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/glycerine/rpc25519/tube"
 	"github.com/glycerine/rpc25519/tube/dbclient"
 )
 
@@ -139,7 +140,7 @@ func TestUsageAndArguments(t *testing.T) {
 	for _, n := range []struct{ db, name string }{{dbclient.Zeus, "zup"}, {dbclient.Hermes, "hermup"}} {
 		var out bytes.Buffer
 		err := launch(t.Context(), n.db, n.name, []string{"-h"}, strings.NewReader(""), &out, &out, false)
-		if err == nil || !strings.Contains(out.String(), n.name+".default.cfg") {
+		if err == nil || !strings.Contains(out.String(), "tup.default.config") {
 			t.Fatal(n, out.String(), err)
 		}
 		if err := launch(t.Context(), n.db, n.name, []string{"a", "b"}, strings.NewReader(""), &out, &out, false); err == nil {
@@ -165,13 +166,21 @@ func TestPartialInputErrorDoesNotWrite(t *testing.T) {
 }
 
 func TestClientConfigErrors(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for name, database := range map[string]string{"zup": dbclient.Zeus, "hermup": dbclient.Hermes} {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 		var out bytes.Buffer
 		start := func(args ...string) error {
 			return launch(t.Context(), database, name, args, strings.NewReader(""), &out, &out, false)
 		}
-		if err := start(); err == nil || !strings.Contains(err.Error(), name+".default.cfg") {
+		shared := filepath.Join(tube.GetConfigDir(), "tup.default.config")
+		if err := start(); err == nil || !strings.Contains(err.Error(), shared) {
+			t.Fatal(name, err)
+		}
+		// A second invocation reads the shared file created on first use.
+		if err := os.WriteFile(shared, []byte("42"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := start(); err == nil || !strings.Contains(err.Error(), shared) {
 			t.Fatal(name, err)
 		}
 		path := filepath.Join(t.TempDir(), "bad.cfg")
