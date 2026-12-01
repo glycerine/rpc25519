@@ -230,7 +230,13 @@ func (m *machine) remember(t Ticket) {
 		return
 	}
 	for _, waiting := range m.requests {
-		if waiting.Origin == t.Origin {
+		if waiting.Origin != t.Origin {
+			continue
+		}
+		// The requester can use its grant and issue its next ticket before
+		// the directory finishes releasing the old grant. Queue that next
+		// ticket now, while still allowing only one waiting ticket per origin.
+		if waiting.Seq >= t.Seq || waiting.Origin != m.grant.Origin || waiting.Seq != m.grant.Seq {
 			return
 		}
 	}

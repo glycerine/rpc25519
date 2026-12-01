@@ -140,13 +140,14 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		}
 	}()
-	busy := map[string]bool{}
+	exchanges := make(map[string]*peerExchange)
 	tick := time.NewTicker(s.period)
 	defer tick.Stop()
 	for {
 		if err := s.fatal(); err != nil {
 			return err
 		}
+		retry := false
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -165,6 +166,7 @@ func (s *Service) Run(ctx context.Context) error {
 				return err
 			}
 			if s.observed == nil || v.View.VersionGT(&s.observed.View) {
+				clear(exchanges)
 				s.observed = &v
 				s.transport.retireAbsent(v.Members)
 				if s.m != nil {
@@ -173,38 +175,96 @@ func (s *Service) Run(ctx context.Context) error {
 				}
 			}
 		case <-tick.C:
-			if !s.leased() {
-				continue
-			}
-			s.m.progress()
-			if !s.leased() {
-				continue
-			}
-			for _, id := range s.m.ids {
-				if id == s.id || busy[id] {
-					continue
-				}
-				pkt := s.m.packet(id)
-				water := s.m.peers[id]
-				if len(pkt.Slots) == 0 && pkt.Published <= water.Validated && pkt.Request.Seq == 0 && pkt.Directive <= water.Reached {
-					continue
-				}
-				busy[id] = true
-				addr := s.m.roster.Routes[id]
-				workers.Add(1)
-				go func() {
-					defer workers.Done()
-					var reply Packet
-					err := s.transport.rpc(ctx, id, addr, exchangeOp, pkt, &reply)
-					_ = s.onLoop(ctx, func() {
-						delete(busy, id)
-						if err == nil && s.leased() && reply.From == id {
-							s.m.receive(reply)
-						}
-					})
-				}()
-			}
+			retry = true
 		}
+		if !s.leased() {
+			continue
+		}
+		s.m.progress()
+		if len(s.m.ids) == 1 {
+			// Local acceptance is already unanimous in a singleton view.
+			if s.m.seen[s.id] > s.m.val[s.id] {
+				s.m.progress()
+			}
+		} else if s.leased() {
+			s.sendPending(ctx, &workers, exchanges, retry)
+		}
+	}
+}
+
+// Within a view, these counters identify new work without rebuilding or
+// comparing slot payloads. A peer reaching a new ownership phase can also
+// make an outstanding slot that it previously declined installable.
+type exchangeMarks struct {
+	issued, published, ticket, directive, reached, peerReached uint64
+}
+
+type peerExchange struct {
+	delivered exchangeMarks
+	inFlight  bool
+	failed    bool
+}
+
+func (m *machine) needsExchange(to string, delivered exchangeMarks, retry bool) (exchangeMarks, bool) {
+	peer := m.peers[to]
+	marks := exchangeMarks{
+		issued: m.seen[m.id], published: m.val[m.id], reached: m.reached(), peerReached: peer.Reached,
+	}
+	if to == m.driver {
+		marks.ticket = m.request().Seq
+	}
+	if m.id == m.driver {
+		marks.directive = m.directive
+	}
+	work := marks.issued > peer.Accepted || marks.published > peer.Validated ||
+		marks.directive > peer.Reached || marks.ticket != 0 ||
+		(to == m.driver && marks.reached > delivered.reached)
+	return marks, work && (marks != delivered || retry)
+}
+
+// Only the event loop accesses exchanges and the machine. While one RPC is
+// in flight, further work accumulates in the machine's existing slot window.
+func (s *Service) sendPending(ctx context.Context, workers *sync.WaitGroup, exchanges map[string]*peerExchange, retry bool) {
+	m := s.m
+	for _, id := range m.ids {
+		if id == m.id {
+			continue
+		}
+		peer := exchanges[id]
+		if peer == nil {
+			peer = &peerExchange{}
+			exchanges[id] = peer
+		}
+		if retry {
+			peer.failed = false
+		}
+		if peer.inFlight || peer.failed {
+			continue
+		}
+		marks, needed := m.needsExchange(id, peer.delivered, retry)
+		if !needed {
+			continue
+		}
+		pkt, addr := m.packet(id), m.roster.Routes[id]
+		peer.inFlight = true
+		workers.Go(func() {
+			var reply Packet
+			err := s.transport.rpc(ctx, id, addr, exchangeOp, pkt, &reply)
+			_ = s.onLoop(ctx, func() {
+				peer.inFlight = false
+				if s.m != m {
+					return
+				}
+				if err != nil || reply.From != id || reply.To != s.id || !reply.View.VersionEqual(&m.roster.View) {
+					peer.failed = true
+					return
+				}
+				if s.leased() {
+					peer.delivered = marks
+					m.receive(reply)
+				}
+			})
+		})
 	}
 }
 
@@ -223,7 +283,6 @@ func (s *Service) Transact(ctx context.Context, tx Transaction) (Result, error) 
 			return
 		}
 		s.m.queue = append(s.m.queue, c)
-		s.m.progress()
 	}); err != nil {
 		return Result{}, err
 	}
