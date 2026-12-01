@@ -18,7 +18,7 @@ func SetupTestCluster(t *testing.T, numNodes, forceLeader, testNum int) (c *Tube
 }
 
 // SetupTestClusterWithCustomConfig is exported so hermes/ testing can use it too.
-func SetupTestClusterWithCustomConfig(cfg *TubeConfig, t *testing.T, numNodes, forceLeader, testNum int) (c *TubeCluster, leader string, leadi int, maxterm int64) {
+func SetupTestClusterWithCustomConfig(cfg *TubeConfig, t testing.TB, numNodes, forceLeader, testNum int) (c *TubeCluster, leader string, leadi int, maxterm int64) {
 
 	if cfg == nil {
 		cfg = NewTubeConfigTest(numNodes, t.Name(), faketime)

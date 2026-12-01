@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -29,47 +28,7 @@ import (
 
 func startMember(t *testing.T, cfg tube.TubeConfig, name string) (*Service, func()) {
 	t.Helper()
-	cfg.MyName = name
-	cfg.PeerServiceName = tube.TUBE_CLIENT
-	cfg.ClockDriftBound = 500 * time.Millisecond
-	m := tube.NewRMember(t.Name(), &cfg)
-	m.TestingAmCzarCh = nil
-	m.Start()
-	ctx, cancel := context.WithCancel(t.Context())
-	s, err := Attach(ctx, m, 100*time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
-	return s, sync.OnceFunc(func() {
-		cancel()
-		m.Czar.Halt.RequestStop()
-		err := <-done
-		if !errors.Is(err, ErrUnavailable) && !errors.Is(err, context.Canceled) {
-			t.Errorf("service stopped: %v", err)
-		}
-		<-m.Czar.Halt.Done.Chan
-	})
-}
-func waitRoster(t *testing.T, s *Service, n int) {
-	t.Helper()
-	var diag string
-	for range 1000 {
-		ready := false
-		err := s.onLoop(t.Context(), func() {
-			ready = s.leased() && len(s.m.ids) == n
-			diag = fmt.Sprintf("observed=%+v active=%t grant=%+v activation=%v", s.observed, s.m != nil, s.grant, s.activationErr)
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ready {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatalf("%s did not acquire a %d-member lease: %s", s.id, n, diag)
+	return startMemberWithConfig(t, cfg, name, 100*time.Millisecond)
 }
 func mustTx(t *testing.T, s *Service, tx Transaction) Result {
 	t.Helper()
