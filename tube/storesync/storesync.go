@@ -6,9 +6,12 @@
 // ZeusDB and Hermes use it the same way. The member that needs the directory
 // (the taker) asks, over its own protocol, a member that holds it (the
 // giver). The giver makes its directory a complete and still image, calls
-// Push, and tells the taker when it is done. The taker has closed its store;
-// jsync builds the new directory beside the old one, reusing what is already
-// there, and renames it into place.
+// Push, and tells the taker when it is done. jsync brings the destination
+// directory up to date one file at a time: it compares the file there with
+// the giver's, writes the new version beside it, and renames that over it.
+// The directory as a whole is in between until the push is complete, so the
+// destination is never the taker's store but a staging directory beside it;
+// see Stage.
 package storesync
 
 import (
@@ -170,20 +173,27 @@ func Push(ctx context.Context, srv *rpc.Server, baseServerName, localService, re
 	}
 }
 
-// A push must never write into a directory that its taker may be using.
-// The taker asks for it, but the answer can be lost while the push goes on,
-// and jsync finishes a directory by renaming it into place. So the taker
-// does not hand out its store directory. It stages a directory beside it
-// that holds the same files, as hard links, has the push rewrite that, and
-// exchanges the two only once it has been told the push is complete. A push
-// that outlives its taker's patience writes to a directory nobody uses.
+// A push must never write into the taker's store. jsync replaces a
+// directory's files one by one, so a push that stops halfway leaves a mixture
+// of two stores, and the taker's request can fail while the push goes on. So
+// the taker does not hand out its store directory. It stages a directory
+// beside it that holds the same files, has the push rewrite that, and
+// exchanges the two only once it has been told the push is complete. Until
+// then its store is whole; a push that outlives its taker's patience writes
+// to a directory nobody uses.
+//
+// Staging does not copy the store. Each file gets a second name in the
+// staging directory: a hard link, or a copy-on-write clone on macOS, where
+// hard links are slow. A YogaDB store is a flat directory of seven files
+// whatever its size, so that is seven of them per take.
 
 const stagingMark, previousMark = ".sync-", ".prev-"
 
-// Stage makes a directory beside dir holding hard links to dir's files, and
-// returns its path. jsync compares against these, so only what differs from
-// the store is sent. dir is not changed by a push into the staging
-// directory: jsync writes new files and renames; it does not write in place.
+// Stage makes a directory beside dir holding a second name for each of dir's
+// files (stageFile), and returns its path. jsync compares against these, so
+// only what differs from the store is sent. dir is not changed by a push
+// into the staging directory: jsync writes a new file and renames it over
+// the old name; it does not write in place.
 func Stage(dir string) (string, error) {
 	dir = filepath.Clean(dir)
 	staging := dir + stagingMark + rpc.NewCryRandSuffix()
@@ -202,7 +212,7 @@ func Stage(dir string) (string, error) {
 		if d.IsDir() {
 			return os.Mkdir(to, 0700)
 		}
-		return os.Link(path, to)
+		return stageFile(path, to)
 	})
 	if err != nil {
 		os.RemoveAll(staging)
