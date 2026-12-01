@@ -25,8 +25,7 @@ type diskView struct {
 	Roster                     Roster
 	// Joined records incarnations that opened this store and never installed
 	// a view. A crash can occur between Tube publication and local installation.
-	Joined        []string
-	StampedValues bool // k rows carry an eight-byte origin HLC before the payload
+	Joined []string
 }
 
 type replicaStore struct {
@@ -264,12 +263,7 @@ func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
 		var scanErr error
 		tx.AscendRange("j", "k", func(k string, b []byte, _ uint64, _ yogadb.HLC) bool {
 			var s Slot
-			if d.view.StampedValues {
-				scanErr = decode(b, &s)
-			} else {
-				s, scanErr = decodeLegacySlot(b)
-			}
-			if scanErr != nil {
+			if scanErr = decode(b, &s); scanErr != nil {
 				return false
 			}
 			if k != slotKey(s.Origin, s.Seq) {
@@ -294,17 +288,13 @@ func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
 			return scanErr
 		}
 		tx.AscendRange("k", "l", func(k string, b []byte, t uint64, _ yogadb.HLC) bool {
-			var version tube.HLC
-			if d.view.StampedValues {
-				if len(b) < 8 {
-					scanErr = fmt.Errorf("missing HLC in ZeusDB record %q", k[1:])
-					return false
-				}
-				version = tube.HLC(binary.BigEndian.Uint64(b))
-				b = b[8:]
-			}
 			key := k[1:]
-			snap.Keys[key] = &Value{Key: key, Val: bytes.Clone(b), Hlc: version, Vtyp: t}
+			if len(b) < 8 {
+				scanErr = fmt.Errorf("missing HLC in ZeusDB record %q", key)
+				return false
+			}
+			version := tube.HLC(binary.BigEndian.Uint64(b))
+			snap.Keys[key] = &Value{Key: key, Val: bytes.Clone(b[8:]), Hlc: version, Vtyp: t}
 			return true
 		})
 		return scanErr
@@ -312,7 +302,7 @@ func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
 	return snap, err
 }
 func (d *replicaStore) install(id string, cp Checkpoint) error {
-	v := diskView{StampedValues: true, Cluster: d.view.Cluster, Tablespace: d.view.Tablespace, Owner: id, Roster: cp.Roster}
+	v := diskView{Cluster: d.view.Cluster, Tablespace: d.view.Tablespace, Owner: id, Roster: cp.Roster}
 	err := d.db.Update(func(tx *yogadb.WriteTx) error {
 		// Clear(true) changes YogaDB's rollback baseline. Individual Deletes
 		// keep the old view recoverable until this transaction commits.

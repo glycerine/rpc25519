@@ -5,7 +5,6 @@ package hermes
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/gob"
 	"errors"
 	"fmt"
@@ -94,18 +93,15 @@ func separateDataDir(path, tubePath string) (string, error) {
 	return dir, nil
 }
 
-// Leave room for both namespaces and the eight-byte history position. Keep
-// ordinary keys readable and retain arbitrarily long Hermes keys in LogEntry.
+// Keep ordinary keys readable. A key too long for a YogaDB row, once the
+// one-byte row namespace is added, is stored under its hash; the metadata row
+// carries the full key.
 func diskKey(key string) string {
 	if len(key) <= yogadb.MaxKeySize-10 {
 		return "k" + key
 	}
 	sum := sha256.Sum256([]byte(key))
 	return "x" + string(sum[:])
-}
-
-func historyKey(key string, pos int) string {
-	return "h" + diskKey(key) + string(binary.BigEndian.AppendUint64(nil, uint64(pos)))
 }
 
 // openStore runs before the replica becomes visible to any caller.
@@ -151,10 +147,10 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 		var saved diskView
 		dec := gob.NewDecoder(bytes.NewReader(raw))
 		var format uint8
-		legacy := dec.Decode(&format) != nil
-		if legacy {
-			dec = gob.NewDecoder(bytes.NewReader(raw))
-		} else if format != 1 {
+		if err := dec.Decode(&format); err != nil {
+			return err
+		}
+		if format != 1 {
 			return fmt.Errorf("unknown Hermes disk format %d", format)
 		}
 		if err := dec.Decode(&saved); err != nil {
@@ -168,7 +164,7 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 		if d.view.Roster.Members[r.id] != "" || slices.Contains(d.view.Joined, r.id) {
 			return errors.New("reopening a Hermes database requires a fresh Tube incarnation")
 		}
-		if err := r.restore(d, legacy); err != nil {
+		if err := r.restore(d); err != nil {
 			return err
 		}
 	} else if d.db.Len() != 0 {
@@ -182,43 +178,25 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 	return nil
 }
 
-func (r *Replica) restore(d *replicaStore, legacy bool) error {
+func (r *Replica) restore(d *replicaStore) error {
 	r.cells = make(map[string]*cell)
-	err := d.db.View(func(tx *yogadb.ReadOnlyTx) error {
+	return d.db.View(func(tx *yogadb.ReadOnlyTx) error {
 		var scanErr error
-		if legacy {
-			tx.AscendRange("h", "i", func(row string, buf []byte, _ uint64, _ yogadb.HLC) bool {
-				var e LogEntry
-				tail, err := e.UnmarshalMsg(buf)
-				if err != nil || len(tail) != 0 {
-					scanErr = fmt.Errorf("invalid Hermes history at %q", row)
-					return false
-				}
-				state := &r.cell(e.Request.Key).state
-				if row != historyKey(e.Request.Key, int(state.Revision)) {
-					scanErr = fmt.Errorf("missing or misplaced Hermes history at %q", row)
-					return false
-				}
-				state.replayLegacy(e)
-				return true
-			})
-		} else {
-			tx.AscendRange("s", "t", func(row string, buf []byte, _ uint64, _ yogadb.HLC) bool {
-				var reader msgp.NilBitsStack
-				key, buf, err := reader.ReadStringBytes(buf)
-				if err != nil || row != "s"+diskKey(key) {
-					scanErr = fmt.Errorf("invalid Hermes metadata key at %q", row)
-					return false
-				}
-				state := &r.cell(key).state
-				tail, err := state.UnmarshalMsg(buf)
-				if err != nil || len(tail) != 0 || !state.validFor(key) {
-					scanErr = fmt.Errorf("invalid Hermes metadata at %q", row)
-					return false
-				}
-				return true
-			})
-		}
+		tx.AscendRange("s", "t", func(row string, buf []byte, _ uint64, _ yogadb.HLC) bool {
+			var reader msgp.NilBitsStack
+			key, buf, err := reader.ReadStringBytes(buf)
+			if err != nil || row != "s"+diskKey(key) {
+				scanErr = fmt.Errorf("invalid Hermes metadata key at %q", row)
+				return false
+			}
+			state := &r.cell(key).state
+			tail, err := state.UnmarshalMsg(buf)
+			if err != nil || len(tail) != 0 || !state.validFor(key) {
+				scanErr = fmt.Errorf("invalid Hermes metadata at %q", row)
+				return false
+			}
+			return true
+		})
 		if scanErr != nil {
 			return scanErr
 		}
@@ -228,7 +206,7 @@ func (r *Replica) restore(d *replicaStore, legacy bool) error {
 			if err != nil {
 				return err
 			}
-			if found != (v != nil) || found && (v.Key != key || v.Vtyp != typ || legacy && !bytes.Equal(v.Value, buf)) {
+			if found != (v != nil) || found && (v.Key != key || v.Vtyp != typ) {
 				return fmt.Errorf("Hermes value and metadata disagree for key %q", key)
 			}
 			if found {
@@ -238,32 +216,6 @@ func (r *Replica) restore(d *replicaStore, legacy bool) error {
 		}
 		return nil
 	})
-	if err != nil || !legacy {
-		return err
-	}
-
-	// Replace every history and the disk header in one recoverable transaction.
-	err = d.db.Update(func(tx *yogadb.WriteTx) error {
-		for key, c := range r.cells {
-			if err := writeMetadata(tx, key, &c.state); err != nil {
-				return err
-			}
-			for i := uint64(0); i < c.state.Revision; i++ {
-				if err := tx.Delete(historyKey(key, int(i))); err != nil {
-					return err
-				}
-			}
-		}
-		return d.view.save(tx)
-	})
-	if err != nil || len(r.cells) == 0 {
-		return err
-	}
-	if _, err = d.db.VacuumVLOG(); err != nil {
-		return err
-	}
-	_, err = d.db.VacuumKV()
-	return err
 }
 
 func (d *replicaStore) close() {

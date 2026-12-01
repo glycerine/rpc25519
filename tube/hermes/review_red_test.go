@@ -1,7 +1,8 @@
 package hermes
 
-// Red tests for the findings in REVIEW.md. Each test names its finding
-// (H1, H2, ...) and is expected to FAIL until that finding is fixed. They
+// Regression tests for the findings in REVIEW.md. Each test names its finding
+// (H1, H2, ...). Every one of them was red on the reviewed tree and is green
+// with the fix described there. They
 // drive the real Replica and Service handlers with the in-memory fixture
 // from replica_test.go; none of them needs the synctest build tag.
 //
@@ -22,7 +23,7 @@ import (
 	"github.com/glycerine/rpc25519/tube"
 )
 
-// H1. A read reply is parked in cell.answers under the caller-chosen ID and
+// H1. A read reply is parked at the replica under the caller-chosen ID and
 // survives the next invalidation. A later, separate read invocation that
 // reuses the ID (zero is the natural default for a read) collects that orphan
 // while the replica is Invalid for a write that has already completed at its
@@ -204,4 +205,49 @@ func TestReviewH6_ExpiredGrantStaysExpiredWhenClockStepsBack(t *testing.T) {
 	g.CzarLeaseUntilTm = f.now.Add(time.Hour)
 	r.Renew(tube.OperatingLeaseRenewal{Vers: g, Until: g.CzarLeaseUntilTm})
 	requireResult(t, r, Request{Key: "k", ID: 4}, Result{})
+}
+
+// H1, replica level. Read replies and update receipts were parked in one map
+// keyed by ID alone. A read presenting the ID of an update whose receipt was
+// never collected got that receipt back as its answer: the value from before
+// the update, on a replica that is Valid at the value after it. Service.Do no
+// longer lets a caller choose a read's handle, but Replica.Try is exported
+// and takes the ID as given, so the two kinds must not share a namespace.
+func TestReviewH1_ReadNeverCollectsAnUpdateReceipt(t *testing.T) {
+	r := newFixture(t, "a").nodes["a"]
+	first := Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("old")}
+	r.Try(first)
+	r.Tick()
+	requireResult(t, r, first, Result{})
+
+	// The update commits; its caller never comes back for the receipt.
+	if _, done, err := r.Try(Request{Key: "k", ID: 7, Kind: Put, Write: Bytes("new")}); done || err != nil {
+		t.Fatal(done, err)
+	}
+	r.Tick()
+
+	got, done, err := r.Try(Request{Key: "k", ID: 7, Kind: Read})
+	if err != nil || !done {
+		t.Fatalf("read on a Valid replica: done=%t err=%v", done, err)
+	}
+	if got.Before == nil || string(got.Before.Value) != "new" {
+		t.Fatalf("a read with the ID of an uncollected update returned that update's receipt (%q) instead of the current value", got.Before.Value)
+	}
+	// And the other direction: a parked read reply is not an update's receipt.
+	f := newFixture(t, "a", "b", "c")
+	a, b, c := f.nodes["a"], f.nodes["b"], f.nodes["c"]
+	b.Try(Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("v1")})
+	inv := b.Tick()
+	a.Deliver(packetTo(t, inv, "a", Invalidate))
+	if _, done, _ := a.Try(Request{Key: "k", ID: 9, Kind: Read}); done {
+		t.Fatal("setup: the read should queue while a is Invalid")
+	}
+	a.Deliver(packetTo(t, c.Deliver(packetTo(t, inv, "c", Invalidate)), "a", Acknowledge)) // a validates and parks the read reply
+	if !a.cells["k"].valid {
+		t.Fatal("setup: a should be Valid")
+	}
+	base := uint64(1)
+	if _, done, err := a.try(Request{Key: "k", ID: 9, Kind: Put, Write: Bytes("v2")}, &base); done {
+		t.Fatalf("an update with the ID of a parked read reply was answered with that reply (err=%v)", err)
+	}
 }

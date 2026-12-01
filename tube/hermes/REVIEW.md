@@ -20,16 +20,52 @@ The core protocol is sound. I could not construct a safety violation in the INV/
 | H6 | Low | Hardening | A grant already seen expired serves again if the wall clock steps back | `TestReviewH6_ExpiredGrantStaysExpiredWhenClockStepsBack` |
 | T1 | Test | Flake | `TestTubeMembershipAndActivation` fails 7 of 14 times after another synctest test, 4 of 358 alone | existing test |
 
-All eleven red tests are checked in and fail today for the stated reason. Nothing in the non-test source was changed.
+All eleven red tests are checked in. Each failed for the stated reason on the reviewed tree, and each passes now: the fixes described below have since been applied to the working tree (see **Status** next). The findings are written as found; the quoted test output is from before the fixes.
 
 ```sh
 cd tube/hermes
 go test -count=1 -run '^TestReview' .                  # H1–H6
 go test -tags synctest -count=1 -run '^TestReview' .   # adds H8, H9, H10
-cd .. && go test -count=1 -run '^TestReviewH7' .       # H7, in package tube
+cd .. && go test -count=1 -run '^TestReviewH7' .       # H7 (two tests), in package tube
 ```
 
 Baseline on this tree: the untagged Hermes suite passes apart from the six new red tests. `proof/check.sh` was rerun: Lean 4 accepted all five modules with warnings as errors, and the axiom audit printed only `propext`, `Quot.sound` and `Classical.choice`. TLC reproduced the README's figures exactly for all five configurations (573,424 / 262,808 / 1,286 / 157,412 / 51 distinct states) and all four deliberately broken controls were caught. The full `-tags synctest` suite passes apart from the red tests and T1.
+
+## Status · fixes applied
+
+Every finding above has been fixed, and the legacy formats are gone (S1). H2 to H10 and T1 are in commit `32c6a048`. The completion of H1 and the S1 removal came after that commit and are in the working tree. File and line references in the findings below are to the reviewed tree, `0c5c474d`.
+
+| ID | What changed | Where |
+| --- | --- | --- |
+| H1 | `Service.do` gives every read its own random handle; `Replica.Try` documents that a read ID names one invocation; read replies and update receipts are parked in separate maps, so neither kind can be answered with the other's (`TestReviewH1_ReadNeverCollectsAnUpdateReceipt`, red before this last part) | `service.go`, `replica.go`, `client.go` (`randomID`) |
+| H2 | `prepare` rejects a caller HLC more than `MaxCallerHLCLead` (30 days) ahead of `tube.PhysicalTime48()`; running out of clock, round or revision space now fails the request instead of leaving it pending | `replica.go` |
+| H3 | An unpinned conflict, local or forwarded, restarts the loop at once | `service.go` |
+| H4 | Request defects are a distinct error type (`requestError`) that ends the call, locally and through a new `rejectOp` reply; `Service.do` checks for a reused update ID before it has a base revision | `replica.go`, `service.go`, `circuit.go` |
+| H5 | Reads and VALs no longer create cells; `Tick` reclaims idle revision-zero cells | `replica.go` |
+| H6 | A grant observed expired stays expired until a later grant arrives (`lapsed`) | `replica.go` |
+| H7 | The czar no longer bumps the version for a new source address, **and** remembers an upcall owed after a silent roster adoption (see the note under H7) | `../czar.go` |
+| H8 | `Run`'s cleanup requests the member to stop; a malformed upcall is skipped instead of ending `Run` | `service.go` |
+| H9 | A link is retired when the peer has left requests unanswered for `circuitTimeout`, tracked per link, not when one caller's deadline passes | `circuit.go` |
+| H10 | `tubeStore.Load` probes each voter with its own bound, as ZeusDB does | `membership.go` |
+| T1 | The single-shot call is retried; the transport reports `errLinkDown` instead of `ErrUnavailable` | `tube_test.go`, `circuit.go` |
+| S1 | All readers for earlier disk, checkpoint and snapshot formats removed, with no backwards compatibility, as you directed. `wire_gen.go` regenerated with greenpack. `TestReplayPreservesPriorCASDecision`, `TestReadOriginalCheckpoint` and `TestCompactLegacyDiskAndCheckpoint` deleted; the helper in `TestYogaDBReplaceHistory` builds its states directly. README updated | `replica.go`, `storage.go`, `membership.go`, `circuit.go`, `wire.go`, `wire_gen.go` |
+| S3 | Done along the way: `Replica.validated` is the one place a cell becomes Valid | `replica.go` |
+
+Two existing tests were edited, both in `tube_test.go`: the T1 retry, and `checkCircuitReconnect`, whose 250 ms context now has to outlast `circuitTimeout` because under the H9 rule a caller's own short deadline no longer retires a link.
+
+Verification on the fixed tree:
+
+- `go test -count=1 .` and `go test -race -count=1 .` pass.
+- `go test -tags synctest -count=1 .` passes in full, with `SCEN0=1 SCEN_BATCH=10 HERMES_SIMNET_STEPS=100` for the simnet campaign, and separately all 100 default-length seeds. `TestTubeMembershipAndActivation` passes inside the whole-package run, where it failed 2 of 2 before, and 20 of 20 times after `TestYogaDBServiceRestart`, where it failed 5 of 12.
+- In `tube/`: both H7 tests, `Test808`, `Test809`, `Test1011` and `Test1016` pass.
+- `SCEN_BATCH=2 go test -race -tags synctest -count=1 .` passes with no race reported. Your shell exports `SCEN_BATCH=100`, so the same command without the override runs 100 simnet seeds, which under the race detector takes about 15 minutes; I compared that run against the original sources and the pace is the same (about 60 seeds in 9 minutes on both), with no race reported in either.
+
+Not done, on purpose:
+
+- The simplifications S2 and S4 to S9. They are refactors better reviewed on their own.
+- H6 is the latch only. Anchoring the deadline to the monotonic clock is still worth doing.
+- H5 reclaims cells but `Tick` still sorts all of them; the work set in S5 is the follow-up.
+- The two open questions under T1 (what halts the circuit, and what state leaks between synctest tests) are still open. The retry removes the symptom.
 
 ## Findings
 
@@ -55,7 +91,7 @@ stale read: a new invocation after put(v2) completed returned "v1" from an orpha
 
 1. In `Service.do`, when `q.Kind == Read`, overwrite `q.ID` with a fresh 64-bit nonce before the first `localTry`. Use the same nonce for every local retry and every forward made by that call. Take the nonce from the source `client.go` already uses (`crypto/rand`); a collision between two live readers of one key would merge their waiters, which is harmless, but a collision with a parked orphan is this bug again, so do not use a small counter.
 2. Document on `Replica.Try` that a read ID identifies one invocation and must not be reused. `Replica.Try` is the handle-based layer the tests drive directly; it cannot tell a retry from a new invocation.
-3. Optional belt and braces: keep read replies and update receipts in separate maps so a read can never collect an update's `Result` under a colliding ID (today `answers` holds both).
+3. Keep read replies and update receipts in separate maps so a read can never collect an update's `Result` under a colliding ID (on the reviewed tree `answers` held both). I first listed this as optional; it matters for direct `Replica.Try` callers, where the ID is taken as given, and it is done.
 
 The simnet client in `simnet_fuzz_test.go` retries one external read invocation through several `do` calls with one ID. After the fix each `do` call has its own nonce, which only means a timed-out attempt cannot collect its predecessor's parked reply.
 
@@ -80,6 +116,10 @@ a reconnect by an unchanged member moved the membership version {CzarLeaseEpoch:
 **Fix.** In `handlePing`, separate identity from routing metadata. Bump the version when `Name`, `PeerID`, `URL`, `PeerServiceName`, `PeerServiceNameVersion` or `NonVoting` changes. When only `Addr` differs, assign `det.Det.Addr = args.Det.Addr` in place and do not bump. `det` already points into `s.members`, so ping replies and the next czar-key write carry the new address. I checked the consumers: the only `Det.Addr` anyone dials is the czar's own (`czar.go:1619`); a member's `Addr` is used for display. `hashPeerIDs` already excludes `Addr`, so the stated rule "only upcall if members PeerIDs actually changed" becomes true.
 
 The red test also asserts the czar still records the new source address, so a fix that simply ignores the change will not pass.
+
+**That fix is not sufficient on its own. I found this out by applying it.** With only the change above, `TestReviewH10` and `TestTubeMembershipAndActivation` both failed: after a czar failover the surviving non-czar member never received a membership upcall for the new epoch, so its Hermes replica held a valid grant for a view it had never observed. The cause is in the NotCzar transition (`czar.go`, "NotCzar primary"). A member that loses the czar election adopts the winner's roster from the czar key with `setVersNoUpcall`, and the comment there says the upcall will come once it has pinged the actual czar. That worked only because the member's first ping arrived from a new source address and so bumped the version. Without the bump the ping reply confirms exactly the roster already stored, the hash is unchanged, and `setVersAt` returns before the upcall.
+
+The complete fix therefore has a second part: `setVersAt` records that an upcall is owed whenever it advances the roster silently, and the next update that is allowed to upcall delivers it even if nothing differs. `TestReviewH7_SilentRosterAdoptionStillUpcallsOnConfirmation` in `tube/czar_hermes_review_red_test.go` pins it, including that an unchanged heartbeat afterwards stays quiet.
 
 I do not recommend a Hermes-side shortcut (skipping the fence when the member set is unchanged). The fence is what makes it safe to promote a donor's tentative successor at activation while a lagging member can still read the parent under its old grant. Removing it needs a different handoff rule and new proofs.
 

@@ -104,22 +104,6 @@ func (q Request) matches(before *Value) bool {
 		bytes.Equal(q.Expect.Value, before.Value)
 }
 
-func (entry LogEntry) swappedOnReplay(before *Value) bool {
-	q := entry.Request
-	if !q.Kind.isCAS() {
-		return false
-	}
-	// A successful CAS has an origin-assigned HLC. Replay its recorded
-	// decision even if the comparison rules have since changed.
-	if entry.Hlc != 0 {
-		return true
-	}
-	// Original string-only checkpoints also have unstamped successes. Their
-	// records and expectations had zero HLC and type, including after import.
-	return q.Kind == CAS && q.matches(before) && (before == nil ||
-		before.Hlc == 0 && before.Vtyp == 0 && q.Expect.Hlc == 0)
-}
-
 func (q Request) apply(before *Value, version tube.HLC, swapped bool) (*Value, Result) {
 	out := Result{Before: before, Swapped: swapped}
 	if q.Kind.isCAS() && !swapped {
@@ -165,22 +149,27 @@ type cell struct {
 	acks    map[string]bool
 	early   map[Tag]map[string]bool
 	pending map[uint64]PeerRequest
-	answers map[uint64]Result
-	refused map[uint64]error // requests that can never be proposed here
+	// Replies parked for a caller that has yet to collect them. Reads and
+	// updates have separate namespaces: a read's ID is only a waiter handle,
+	// and it must never be answered with an update's receipt or the reverse.
+	reads    map[uint64]Result
+	receipts map[uint64]Result
+	refused  map[uint64]error // requests that can never be proposed here
 }
 
 // idle reports a cell that is indistinguishable from an untouched key: Valid
 // at revision zero, which implies a zero tag, with nothing waiting on it.
 func (c *cell) idle() bool {
 	return c.valid && c.state.Revision == 0 &&
-		len(c.pending)+len(c.answers)+len(c.refused)+len(c.early) == 0
+		len(c.pending)+len(c.reads)+len(c.receipts)+len(c.refused)+len(c.early) == 0
 }
 
 // validated runs each time the installed candidate becomes readable. Replies
 // parked for callers that never collected them are dropped before the new
 // value answers the current waiters.
 func (r *Replica) validated(c *cell) {
-	clear(c.answers)
+	clear(c.reads)
+	clear(c.receipts)
 	clear(c.refused)
 	c.valid = true
 	r.notify()
@@ -198,7 +187,7 @@ func (r *Replica) refuse(c *cell, id uint64, format string, args ...any) []Messa
 }
 
 func newCell() *cell {
-	return &cell{valid: true, pending: make(map[uint64]PeerRequest), answers: make(map[uint64]Result)}
+	return &cell{valid: true, pending: make(map[uint64]PeerRequest), reads: make(map[uint64]Result), receipts: make(map[uint64]Result)}
 }
 
 func (s KeyState) clone() *KeyState {
@@ -219,14 +208,6 @@ func (s *KeyState) validFor(key string) bool {
 	return true
 }
 
-// replayLegacy is used only while importing pre-compaction databases and checkpoints.
-func (s *KeyState) replayLegacy(entry LogEntry) {
-	s.Value, s.Reply = entry.Request.apply(s.Value, entry.Hlc, entry.swappedOnReplay(s.Value))
-	s.Clock = max(s.Clock, entry.Hlc)
-	s.ID = entry.Request.ID
-	s.Revision++
-}
-
 func (s *KeyState) receipt(id uint64) (Result, bool) {
 	return s.Reply, s.Revision != 0 && s.ID == id
 }
@@ -236,10 +217,10 @@ func (s *KeyState) receipt(id uint64) (Result, bool) {
 func (c *cell) drain() {
 	for id, q := range c.pending {
 		if q.Command.Kind == Read {
-			c.answers[id] = Result{Before: c.state.Value}
+			c.reads[id] = Result{Before: c.state.Value}
 			delete(c.pending, id)
 		} else if got, ok := c.state.receipt(id); ok {
-			c.answers[id] = got
+			c.receipts[id] = got
 			delete(c.pending, id)
 		} else if q.Revision != nil && *q.Revision < c.state.Revision {
 			delete(c.pending, id)
@@ -451,8 +432,12 @@ func (r *Replica) try(q Request, base *uint64) (Result, bool, error) {
 	if pending && !prior.Command.equal(q) {
 		return Result{}, false, reject("request ID %d reused", q.ID)
 	}
-	if got, ok := c.answers[q.ID]; ok {
-		delete(c.answers, q.ID)
+	parked := c.receipts
+	if q.Kind == Read {
+		parked = c.reads
+	}
+	if got, ok := parked[q.ID]; ok {
+		delete(parked, q.ID)
 		return got.clone(), true, nil
 	}
 	if err, ok := c.refused[q.ID]; ok {

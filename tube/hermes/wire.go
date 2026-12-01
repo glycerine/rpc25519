@@ -53,12 +53,6 @@ type KeyState struct {
 	Reply    Result   `zid:"4"`
 }
 
-// LogEntry decodes the command records in older databases and checkpoints.
-type LogEntry struct {
-	Request Request  `zid:"0"`
-	Hlc     tube.HLC `zid:"1"` // Zero for a failed CAS or a legacy entry predating write versions.
-}
-
 type Tag struct {
 	Round  uint64 `zid:"0"`
 	Origin string `zid:"1"`
@@ -87,11 +81,4 @@ type SnapshotReply struct {
 	Available   bool                 `zid:"0"`
 	Uninstalled bool                 `zid:"1"`
 	Keys        map[string]*KeyState `zid:"2"`
-}
-
-// LegacySnapshotReply is read only for handoff from a pre-compaction donor.
-type LegacySnapshotReply struct {
-	Available   bool                  `zid:"0"`
-	Uninstalled bool                  `zid:"1"`
-	Keys        map[string][]LogEntry `zid:"2"`
 }

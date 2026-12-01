@@ -85,7 +85,7 @@ CAS compares both `Expect.Vtyp` and `Expect.Value` at the key selected by `Reque
 
 The origin assigns a fresh HLC to each successful update, advancing past the replacement's timestamp and versions it has learned. The chosen version travels with the resulting value in INV and in checkpoints. Reads return the stored version. Each update has a unique operation ID per key. After a timeout or `ErrOutcomeUnknown`, starting a new call with that ID can apply the update again if a later write replaced its receipt. The Hermes proposal tag orders concurrent candidates.
 
-Earlier Tube checkpoints with string values load with zero HLC and type. Live peers in one Hermes data view must use the same wire format and CAS semantics.
+Live peers in one Hermes data view must use the same wire format and CAS semantics.
 
 ### Persistent storage
 
@@ -95,7 +95,7 @@ By default, Hermes creates `hermes-<tablespace SHA-256>.yogadb` under the config
 
 YogaDB keeps one native value row and one metadata row per updated key. The metadata carries the Hermes HLC, per-key revision and latest reply, including the prior value needed by CAS and fetch-add. Each acceptance overwrites those rows atomically before sending INV or ACK. A deletion removes the value row and retains the latest metadata. INV, checkpoints and retained in-memory state have constant size per key for fixed-size values, regardless of update count. YogaDB auto-vacuum reclaims obsolete physical records.
 
-On first open, Hermes folds older on-disk command logs into materialized state, checks the result against the native value row, and removes the history rows in one transaction. Hermes reads older Tube checkpoints and sealed donor snapshots, then publishes the compact format at the next activation. Upgrade all members of a data view to the same circuit format. The separate fragment opcodes keep incompatible peers from interpreting a compact checkpoint as an empty one.
+Hermes reads one disk layout, one checkpoint format and one circuit format. The readers for the earlier command-log layouts were removed on 1 December 2026. A database, activation record or peer from before that is rejected, so start such a tablespace afresh.
 
 On restart, the fresh RMember can use its predecessor's exclusively owned database as a sealed donor after the lease barrier. Tube selects the next checkpoint and roster before the replica serves reads or writes. Recovery relies on the original up-to-date replica directories and Tube's activation record.
 

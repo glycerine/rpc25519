@@ -17,12 +17,9 @@ import (
 // server address is reused. Each direction reuses its own outbound circuit.
 const servicePrefix = "hermes-"
 
-const snapshotOp = 3 // A read-only request understood by older donors.
-const legacySnapshotReplyOp = 6
+const snapshotOp = 3
 
 const (
-	// Opcodes 1 through 6 carried command logs. Separate opcodes prevent
-	// older peers from treating a new snapshot as an empty one.
 	deliverOp = iota + 7
 	tryOp
 	resultOp
@@ -378,18 +375,6 @@ func (p *circuitPeer) Snapshot(ctx context.Context, id, addr string, v tube.RMVe
 	f, err := p.request(ctx, addr, id, snapshotOp, b)
 	if err != nil {
 		return
-	}
-	if f.FragOp == legacySnapshotReplyOp {
-		var old LegacySnapshotReply
-		tail, err := old.UnmarshalMsg(f.Payload)
-		if err != nil || len(tail) != 0 {
-			return s, errors.New("invalid legacy Hermes snapshot")
-		}
-		keys, err := compactLogs(old.Keys)
-		if err != nil {
-			return s, err
-		}
-		return SnapshotReply{Available: old.Available, Uninstalled: old.Uninstalled, Keys: keys}, nil
 	}
 	if f.FragOp != snapshotReplyOp {
 		return s, errors.New("unexpected Hermes snapshot fragment")

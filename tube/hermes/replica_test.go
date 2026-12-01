@@ -3,7 +3,6 @@ package hermes
 import (
 	"bytes"
 	"context"
-	"encoding/gob"
 	"errors"
 	"math"
 	"reflect"
@@ -227,7 +226,7 @@ func TestCompletedReadsReleaseReplies(t *testing.T) {
 	for id := range uint64(512) {
 		requireResult(t, r, Request{Key: "k", ID: id}, Result{})
 	}
-	if n := len(r.cell("k").answers); n != 0 {
+	if n := len(r.cell("k").reads); n != 0 {
 		t.Fatalf("retained %d completed read replies", n)
 	}
 }
@@ -308,72 +307,6 @@ func TestRecordVersionAndOwnership(t *testing.T) {
 	sum := read(13)
 	if sum.Hlc <= current.Hlc || sum.Vtyp != 24 || !bytes.Equal(sum.Value, []byte{1, 0}) {
 		t.Fatalf("increment produced %+v", sum)
-	}
-}
-
-func TestReplayPreservesPriorCASDecision(t *testing.T) {
-	r := newFixture(t, "a").nodes["a"]
-	record := &Value{Key: "k", Value: []byte("same"), Vtyp: 7}
-	stale := record.clone()
-	stale.Hlc = 122
-	oldFailure := Request{Key: "k", ID: 2, Kind: CAS, Expect: stale, Write: Bytes("unused")}
-	oldSuccess := Request{Key: "k", ID: 3, Kind: CAS, Expect: Bytes("same"), Write: record}
-	// First a version-sensitive CAS failed. A later bytes-only CAS succeeded
-	// with expected type zero against stored type seven.
-	for _, entry := range []LogEntry{
-		{Request: Request{Key: "k", ID: 1, Kind: Put, Write: record}, Hlc: 123},
-		{Request: oldFailure},
-		{Request: oldSuccess, Hlc: 124},
-	} {
-		r.cell("k").state.replayLegacy(entry)
-		r.clock = r.cell("k").state.Clock
-	}
-	want := record.clone()
-	want.Hlc = 123
-	requireResult(t, r, oldSuccess, Result{Before: want, Swapped: true})
-	want.Hlc = 124
-	fresh := oldSuccess
-	fresh.ID = 4
-	r.Try(fresh)
-	r.Tick()
-	requireResult(t, r, fresh, Result{Before: want})
-	requireResult(t, r, Request{Key: "k", ID: 5}, Result{Before: want})
-}
-
-func TestReadOriginalCheckpoint(t *testing.T) {
-	type oldValue struct {
-		Present bool
-		Data    string
-	}
-	type oldRequest struct {
-		Key           string
-		ID            uint64
-		Kind          Kind
-		Expect, Write oldValue
-	}
-	original := struct {
-		Roster Roster
-		Keys   map[string][]oldRequest
-	}{Keys: map[string][]oldRequest{"k": {
-		{Key: "k", ID: 1, Kind: Put, Write: oldValue{Present: true}},
-		{Key: "k", ID: 2, Kind: CAS, Expect: oldValue{Present: true}, Write: oldValue{true, "\x00\xff"}},
-	}}}
-	var b bytes.Buffer
-	if err := gob.NewEncoder(&b).Encode(original); err != nil {
-		t.Fatal(err)
-	}
-	cp, err := decodeCheckpoint(b.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := newFixture(t, "a").nodes["a"]
-	r.cell("k").state = *cp.Keys["k"].clone()
-	got, done, err := r.Try(Request{Key: "k", ID: 3})
-	if err != nil || !done || !got.Before.Equal(&Value{Key: "k", Value: []byte{0, 0xff}}) {
-		t.Fatalf("legacy record %+v, %v", got.Before, err)
-	}
-	if prior := r.cell("k").state.Reply; !prior.Swapped || !prior.Before.Equal(&Value{Key: "k"}) {
-		t.Fatal("legacy CAS receipt lost its present empty value")
 	}
 }
 

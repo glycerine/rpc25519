@@ -2,8 +2,9 @@
 
 package hermes
 
-// Red integration tests for REVIEW.md findings that need real Tube membership
-// and rpc25519 circuits. Expected to FAIL until the finding is fixed.
+// Regression tests for REVIEW.md findings that need real Tube membership and
+// rpc25519 circuits. Each was red on the reviewed tree and is green with the
+// fix described there.
 //
 //	go test -tags synctest -count=1 -run '^TestReview' .
 

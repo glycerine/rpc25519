@@ -109,82 +109,18 @@ func (s *tubeStore) Load(ctx context.Context) (Checkpoint, int64, error) {
 
 const checkpointFormat uint8 = 2
 
-func compactLogs(logs map[string][]LogEntry) (map[string]*KeyState, error) {
-	keys := make(map[string]*KeyState, len(logs))
-	for key, log := range logs {
-		state := new(KeyState)
-		for _, entry := range log {
-			if entry.Request.Key != key {
-				return nil, fmt.Errorf("misplaced legacy entry for %q", key)
-			}
-			state.replayLegacy(entry)
-		}
-		if state.Revision != 0 {
-			keys[key] = state
-		}
-	}
-	return keys, nil
-}
-
 func decodeCheckpoint(data []byte) (Checkpoint, error) {
 	var cp Checkpoint
 	dec := gob.NewDecoder(bytes.NewReader(data))
 	var format uint8
-	if err := dec.Decode(&format); err == nil {
-		if format == 1 {
-			var old struct {
-				Roster Roster
-				Keys   map[string][]LogEntry
-			}
-			if err := dec.Decode(&old); err != nil {
-				return cp, err
-			}
-			cp.Roster = old.Roster
-			cp.Keys, err = compactLogs(old.Keys)
-			return cp, err
-		}
-		if format != checkpointFormat {
-			return cp, fmt.Errorf("unsupported Hermes checkpoint format %d", format)
-		}
-		err = dec.Decode(&cp)
+	if err := dec.Decode(&format); err != nil {
 		return cp, err
 	}
-	// The original stream starts directly with a checkpoint struct. Its
-	// ordered commands reconstruct receipts, including present empty values.
-	type oldValue struct {
-		Present bool
-		Data    string
+	if format != checkpointFormat {
+		return cp, fmt.Errorf("unsupported Hermes checkpoint format %d", format)
 	}
-	var old struct {
-		Roster Roster
-		Keys   map[string][]struct {
-			Key           string
-			ID            uint64
-			Kind          Kind
-			Expect, Write oldValue
-		}
-	}
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&old); err != nil {
-		return cp, err
-	}
-	value := func(key string, v oldValue) *Value {
-		if !v.Present {
-			return nil
-		}
-		return &Value{Key: key, Value: []byte(v.Data)}
-	}
-	cp.Roster = old.Roster
-	cp.Keys = make(map[string]*KeyState, len(old.Keys))
-	for key, log := range old.Keys {
-		state := new(KeyState)
-		for _, q := range log {
-			state.replayLegacy(LogEntry{Request: Request{Key: q.Key, ID: q.ID, Kind: q.Kind, Expect: value(q.Key, q.Expect), Write: value(q.Key, q.Write)}})
-		}
-		if state.Revision != 0 {
-			cp.Keys[key] = state
-		}
-	}
-	return cp, nil
+	err := dec.Decode(&cp)
+	return cp, err
 }
 
 func (s *tubeStore) Publish(ctx context.Context, version int64, cp Checkpoint) error {
@@ -334,11 +270,7 @@ func (r *Replica) reconcile(ctx context.Context, store ManifestStore, fetch snap
 				snap = r.snapshot(source.Roster.View)
 			} else {
 				trial, cancel := context.WithTimeout(ctx, 2*time.Second)
-				addr := source.Roster.Routes[id]
-				if addr == "" { // Activation records written before circuit routes were persisted.
-					addr = target.Routes[id]
-				}
-				snap, err = fetch(trial, id, addr, source.Roster.View)
+				snap, err = fetch(trial, id, source.Roster.Routes[id], source.Roster.View)
 				cancel()
 				if err != nil {
 					snap = SnapshotReply{}

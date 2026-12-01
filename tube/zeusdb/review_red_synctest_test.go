@@ -2,8 +2,8 @@
 
 package zeusdb
 
-// Red integration test for REVIEW.md finding Z5. It needs real Tube
-// membership. Expected to FAIL until the finding is fixed.
+// Regression test for REVIEW.md finding Z5. It needs real Tube membership.
+// It was red on the reviewed tree and is green with the fix described there.
 //
 //	go test -tags synctest -count=1 -run '^TestReview' .
 

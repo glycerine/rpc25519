@@ -1,7 +1,8 @@
 package zeusdb
 
-// Red tests for the findings in REVIEW.md. Each test names its finding
-// (Z1, Z2, ...) and is expected to FAIL until that finding is fixed. They
+// Regression tests for the findings in REVIEW.md. Each test names its finding
+// (Z1, Z2, ...). Z1 to Z4 were red on the reviewed tree and are green with the
+// fixes described there; Z7 was added together with its change. They
 // drive real machines with the in-memory helpers from protocol_test.go
 // (cluster, submit, drive, complete); none needs the synctest build tag.
 //

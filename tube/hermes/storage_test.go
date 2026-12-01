@@ -3,7 +3,6 @@ package hermes
 import (
 	"bytes"
 	"context"
-	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"math"
@@ -259,21 +258,16 @@ func TestYogaDBReplaceHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Renew(tube.OperatingLeaseRenewal{Vers: f.v.View, Until: f.v.View.CzarLeaseUntilTm})
-	entry := func(id uint64, data string) LogEntry {
-		return LogEntry{Request: Request{Key: "k", ID: id, Kind: Put, Write: Bytes(data)}, Hlc: tube.HLC(id)}
-	}
-	deliver := func(round uint64, entries ...LogEntry) {
+	// The first candidate is three revisions ahead; the one that supersedes it
+	// is two. Each acceptance replaces the stored state as a whole.
+	deliver := func(round, revision, id uint64, data string) {
 		t.Helper()
-		state := new(KeyState)
-		for _, e := range entries {
-			state.replayLegacy(e)
-		}
+		state := &KeyState{Value: &Value{Key: "k", Value: []byte(data), Hlc: tube.HLC(id)}, Clock: tube.HLC(id), Revision: revision, ID: id}
 		inv := Message{From: "remote", To: "local", View: f.v.View, Tag: Tag{Round: round, Origin: "remote"}, Key: "k", Kind: Invalidate, State: state}
 		packetTo(t, r.Deliver(inv), "remote", Acknowledge)
 	}
-	first := entry(1, "first")
-	deliver(1, first, entry(2, "discarded"), entry(3, "discarded tail"))
-	deliver(2, first, entry(4, "winner"))
+	deliver(1, 3, 3, "discarded tail")
+	deliver(2, 2, 4, "winner")
 	r.stop()
 
 	fresh := diskReplica(t, dir, "fresh", &f.now)
@@ -328,7 +322,7 @@ func TestBoundedStateAndExpiredAttempt(t *testing.T) {
 	if afterINV > beforeINV+16 || afterCP > beforeCP+16 || r.disk.db.Len() != 3 {
 		t.Fatalf("after 1024 writes: INV %d -> %d, snapshot %d -> %d, rows %d", beforeINV, afterINV, beforeCP, afterCP, r.disk.db.Len())
 	}
-	if c := r.cell(key); len(c.answers) != 0 || len(c.pending) != 0 {
+	if c := r.cell(key); len(c.reads) != 0 || len(c.receipts) != 0 || len(c.pending) != 0 {
 		t.Fatal("retained completed client calls")
 	}
 	if _, done, err := r.try(first, &base); done || !errors.Is(err, ErrOutcomeUnknown) {
@@ -341,76 +335,4 @@ func TestBoundedStateAndExpiredAttempt(t *testing.T) {
 	if _, done, err := r.try(stale, &revision); done || !errors.Is(err, errConflict) {
 		t.Fatalf("losing attempt done=%t err=%v", done, err)
 	}
-}
-
-func TestCompactLegacyDiskAndCheckpoint(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Unix(100, 0)
-	f := newFixture(t, "old")
-	q := Request{Key: "hot", Kind: Put, ID: 1, Write: &Value{Value: []byte("first"), Vtyp: 19}}
-	log := []LogEntry{{Request: q, Hlc: 30}, {Request: Request{Key: q.Key, ID: 2, Kind: CAS, Expect: Bytes("wrong")}}}
-	var view, checkpoint bytes.Buffer
-	owner := diskView{Owner: "old", Cluster: "cluster", Tablespace: "table", Roster: f.v}
-	if err := gob.NewEncoder(&view).Encode(owner); err != nil {
-		t.Fatal(err)
-	}
-	enc := gob.NewEncoder(&checkpoint)
-	if err := enc.Encode(uint8(1)); err != nil {
-		t.Fatal(err)
-	}
-	if err := enc.Encode(struct {
-		Roster Roster
-		Keys   map[string][]LogEntry
-	}{f.v, map[string][]LogEntry{q.Key: log}}); err != nil {
-		t.Fatal(err)
-	}
-	cp, err := decodeCheckpoint(checkpoint.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "hermes.lock"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	db, err := yogadb.OpenFlexDB(dir, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.AllowReads()
-	err = db.Update(func(tx *yogadb.WriteTx) error {
-		for i, e := range log {
-			raw, err := e.MarshalMsg(nil)
-			if err != nil {
-				return err
-			}
-			if _, err = tx.Put(historyKey(q.Key, i), raw, 0); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.Put("v"+diskKey(q.Key), q.Write.Value, q.Write.Vtyp); err != nil {
-			return err
-		}
-		_, err := tx.Put("view", view.Bytes(), 0)
-		return err
-	})
-	db.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	check := func(id string) {
-		r := diskReplica(t, dir, id, &now)
-		defer r.stop()
-		got, want := r.cells[q.Key].state, cp.Keys[q.Key]
-		if got.Revision != 2 || got.ID != 2 || got.Clock != 30 || !got.Value.Equal(want.Value) || !got.Reply.Before.Equal(want.Reply.Before) || got.Reply.Swapped {
-			t.Fatalf("migrated state %+v", got)
-		}
-		if r.disk.db.Len() != 3 {
-			t.Fatalf("legacy rows remain: %d", r.disk.db.Len())
-		}
-		_, found, _, _, err := r.disk.db.Get(historyKey(q.Key, 0))
-		if err != nil || found {
-			t.Fatal("retained history row", err)
-		}
-	}
-	check("fresh")
-	check("next")
 }
