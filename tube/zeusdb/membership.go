@@ -1,10 +1,8 @@
 package zeusdb
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"maps"
@@ -91,8 +89,7 @@ func (s *tubeStore) Load(ctx context.Context) (Checkpoint, int64, error) {
 		}
 		return Checkpoint{}, 0, err
 	}
-	var cp Checkpoint
-	err = decode(t.Val, &cp)
+	cp, err := decodeCheckpoint(t.Val)
 	if err != nil {
 		return cp, 0, err
 	}
@@ -105,15 +102,14 @@ func (s *tubeStore) Load(ctx context.Context) (Checkpoint, int64, error) {
 func (s *tubeStore) Publish(ctx context.Context, version int64, cp Checkpoint) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var b bytes.Buffer
-	enc := gob.NewEncoder(&b)
-	if err := enc.Encode(cp); err != nil {
+	b, err := encodeCheckpoint(cp)
+	if err != nil {
 		return err
 	}
 	if version == 0 {
 		// RenameTable checks destination absence inside the Tube transaction.
 		// A delayed or duplicate genesis can never overwrite an active table.
-		if _, err := s.client.Write(ctx, s.stage, "view", b.Bytes(), 0, nil, "", 0, false); err != nil {
+		if _, err := s.client.Write(ctx, s.stage, "view", b, 0, nil, "", 0, false); err != nil {
 			return err
 		}
 		_, err := s.client.RenameTable(ctx, s.stage, s.table, 0, nil)
@@ -126,7 +122,7 @@ func (s *tubeStore) Publish(ctx context.Context, version int64, cp Checkpoint) e
 		}
 		return err
 	}
-	t, err := s.client.CAS(ctx, s.table, "view", nil, b.Bytes(), 0, nil, "", 0, false, version, 0)
+	t, err := s.client.CAS(ctx, s.table, "view", nil, b, 0, nil, "", 0, false, version, 0)
 	if err == nil && !t.CASwapped {
 		return errors.New("another worker activated the view")
 	}
@@ -279,6 +275,10 @@ func (s *Service) reconcile(ctx context.Context) error {
 						break
 					}
 				}
+			}
+			next.Clock = source.Clock
+			for _, w := range witnesses {
+				next.Clock = max(next.Clock, w.Clock)
 			}
 			next.Keys, err = recoverCut(source.Keys, witnesses)
 			if err != nil {

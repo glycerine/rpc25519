@@ -75,8 +75,8 @@ Run `TLA2TOOLS_JAR=/absolute/path/to/tla2tools.jar ./proof/check.sh` with Java a
 ```go
 result, err := service.Transact(ctx, zeusdb.Transaction{
     {Kind: zeusdb.Check, Key: "order/42"},
-    {Kind: zeusdb.Put, Key: "order/42", Value: &zeusdb.Value{Bytes: []byte("paid"), Vtyp: 1}},
-    {Kind: zeusdb.Put, Key: "receipt/42", Value: &zeusdb.Value{Bytes: []byte("issued"), Vtyp: 2}},
+    {Kind: zeusdb.Put, Key: "order/42", Value: &zeusdb.Value{Val: []byte("paid"), Vtyp: 1}},
+    {Kind: zeusdb.Put, Key: "receipt/42", Value: &zeusdb.Value{Val: []byte("issued"), Vtyp: 2}},
 })
 ```
 
@@ -90,6 +90,8 @@ Check `err` before inspecting `result.Applied`. A predicate miss returns the val
 | Elect the checkpoint, collect sealed prefixes, replay missing slots | [Service.reconcile and recoverCut](membership.go) |
 | Exchange cumulative acknowledgments and retransmit immutable slots | [circuitPeer.dial, rpc and receive](circuit.go) |
 | Check one concrete overlapping two-key pipeline execution against Data actions | [Go trace generator](trace_test.go) and [TLA+ trace matcher](proof/Trace.tla) |
+
+A present record carries `Key string`, `Val []byte`, `Hlc tube.HLC`, and `Vtyp uint64`. The operation selects the key. A Put or Add may omit the key inside its value or supply the same key. The owner stamps all writes in one transaction with a single HLC greater than its accepted clock and the caller’s write timestamps. Replication, recovery, and local reads preserve this HLC. Check compares bytes and type. A record from a pre-HLC database has Hlc zero until it is rewritten. Stop the old ZeusDB processes before upgrading the data roster together.
 
 The Go window is eight slots per origin. Each outgoing Zeus circuit runs on a reusable rpc25519 client that the service can redial independently after a broken stream. Requests, replies and snapshot transfers all travel over peer circuits. The RMember service remains responsible for membership and leases. The default ZeusDB directory is a sibling of Tube’s store. `ZEUSDB_DATA_DIR` can select the dedicated directory for a member. An overlapping path is rejected.
 

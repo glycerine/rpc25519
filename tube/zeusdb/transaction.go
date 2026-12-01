@@ -4,14 +4,22 @@ package zeusdb
 import (
 	"bytes"
 	"errors"
-	"github.com/glycerine/yogadb"
+	"fmt"
+	"math"
 	"math/big"
 	"slices"
+
+	"github.com/glycerine/rpc25519/tube"
+	"github.com/glycerine/yogadb"
 )
 
+// Value is a ZeusDB record. A nil *Value means the key is absent. Put and
+// Add take an optional caller Hlc and store the transaction owner's later Hlc.
 type Value struct {
-	Bytes []byte
-	Vtyp  uint64
+	Key  string
+	Val  []byte
+	Hlc  tube.HLC
+	Vtyp uint64
 }
 type Kind uint8
 
@@ -43,13 +51,15 @@ func copyValue(v *Value) *Value {
 	if v == nil {
 		return nil
 	}
-	return &Value{bytes.Clone(v.Bytes), v.Vtyp}
+	out := *v
+	out.Val = bytes.Clone(v.Val)
+	return &out
 }
-func equal(a, b *Value) bool {
+func matchesPayload(a, b *Value) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return a.Vtyp == b.Vtyp && bytes.Equal(a.Bytes, b.Bytes)
+	return a.Vtyp == b.Vtyp && bytes.Equal(a.Val, b.Val)
 }
 func (tx Transaction) prepare() (program Transaction, keys []string, readOnly bool, err error) {
 	if len(tx) == 0 {
@@ -59,6 +69,14 @@ func (tx Transaction) prepare() (program Transaction, keys []string, readOnly bo
 	for _, op := range tx {
 		if op.Kind > Add || len(op.Key) > yogadb.MaxKeySize-1 || (op.Kind == Put || op.Kind == Add) && op.Value == nil || (op.Kind == Get || op.Kind == Delete) && op.Value != nil {
 			return nil, nil, false, errors.New("invalid ZeusDB operation")
+		}
+		if op.Kind == Put || op.Kind == Add {
+			if op.Value.Key != "" && op.Value.Key != op.Key {
+				return nil, nil, false, fmt.Errorf("record key %q differs from operation key %q", op.Value.Key, op.Key)
+			}
+			if op.Value.Hlc == math.MaxInt64 {
+				return nil, nil, false, errors.New("caller HLC has no successor")
+			}
 		}
 		op.Value = copyValue(op.Value)
 		program = append(program, op)
@@ -70,7 +88,28 @@ func (tx Transaction) prepare() (program Transaction, keys []string, readOnly bo
 	slices.Sort(keys)
 	return program, slices.Compact(keys), readOnly, nil
 }
-func evaluate(tx Transaction, keys []string, store map[string]*Value) (Result, map[string]*Value) {
+
+// The owner assigns one version to all the records written by an atomic
+// transaction. A comparison operand never contributes a clock observation.
+func (tx Transaction) writeVersion(clock tube.HLC) (tube.HLC, error) {
+	var observed tube.HLC
+	writesValue := false
+	for _, op := range tx {
+		if op.Kind == Put || op.Kind == Add {
+			observed = max(observed, op.Value.Hlc)
+			writesValue = true
+		}
+	}
+	if !writesValue {
+		return 0, nil
+	}
+	if clock == math.MaxInt64 {
+		return 0, errors.New("ZeusDB write clock exhausted")
+	}
+	return clock.ReceiveMessageWithHLC(observed), nil
+}
+
+func evaluate(tx Transaction, keys []string, store map[string]*Value, version tube.HLC) (Result, map[string]*Value) {
 	patch := make(map[string]*Value, len(keys))
 	for _, k := range keys {
 		patch[k] = store[k]
@@ -81,11 +120,11 @@ func evaluate(tx Transaction, keys []string, store map[string]*Value) (Result, m
 		res.Before = append(res.Before, copyValue(old))
 		switch op.Kind {
 		case Put:
-			patch[op.Key] = op.Value
+			patch[op.Key] = &Value{Key: op.Key, Val: op.Value.Val, Hlc: version, Vtyp: op.Value.Vtyp}
 		case Delete:
 			patch[op.Key] = nil
 		case Check:
-			if !equal(old, op.Value) {
+			if !matchesPayload(old, op.Value) {
 				res.Applied = false
 				for _, k := range keys {
 					patch[k] = store[k]
@@ -95,10 +134,10 @@ func evaluate(tx Transaction, keys []string, store map[string]*Value) (Result, m
 		case Add:
 			var sum, delta big.Int
 			if old != nil {
-				sum.SetBytes(old.Bytes)
+				sum.SetBytes(old.Val)
 			}
-			delta.SetBytes(op.Value.Bytes)
-			patch[op.Key] = &Value{Bytes: sum.Add(&sum, &delta).Bytes(), Vtyp: op.Value.Vtyp}
+			delta.SetBytes(op.Value.Val)
+			patch[op.Key] = &Value{Key: op.Key, Val: sum.Add(&sum, &delta).Bytes(), Hlc: version, Vtyp: op.Value.Vtyp}
 		}
 	}
 	return res, patch

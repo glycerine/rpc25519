@@ -112,10 +112,16 @@ func TestNoHealPartition(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go func() { _, _ = a.Transact(ctx, Transaction{txPut("x", "pending"), txPut("y", "pending")}) }()
+		var pendingVersion tube.HLC
 		applied := false
 		for i := 0; i < 100 && !applied; i++ {
 			time.Sleep(20 * time.Millisecond)
-			_ = b.onLoop(t.Context(), func() { applied = b.m != nil && equal(b.m.keys["x"], word("pending")) && !b.m.readable([]string{"x"}) })
+			_ = b.onLoop(t.Context(), func() {
+				applied = b.m != nil && matchesPayload(b.m.keys["x"], word("pending")) && !b.m.readable([]string{"x"})
+				if applied {
+					pendingVersion = b.m.keys["x"].Hlc
+				}
+			})
 		}
 		if !applied {
 			t.Fatal("did not reach the partial R-INV crash window")
@@ -131,14 +137,18 @@ func TestNoHealPartition(t *testing.T) {
 		waitRoster(t, b, 2)
 		waitRoster(t, c, 2)
 		before := mustTx(t, c, Transaction{txGet("x"), txGet("y")})
-		if !equal(before.Before[0], word("pending")) || !equal(before.Before[1], word("pending")) {
-			t.Fatal("lost surviving applied R-INV", before)
+		if pendingVersion == 0 {
+			t.Fatal("pending write had no HLC")
 		}
+		requireRecord(t, before.Before[0], "x", []byte("pending"), 7, pendingVersion)
+		requireRecord(t, before.Before[1], "y", []byte("pending"), 7, pendingVersion)
 		mustTx(t, b, Transaction{txPut("x", "new"), txPut("y", "new")})
 		after := mustTx(t, c, Transaction{txGet("x"), txGet("y")})
-		if !equal(after.Before[0], word("new")) || !equal(after.Before[1], word("new")) {
-			t.Fatal("stale reconfigured read", after)
+		if after.Before[0] == nil || after.Before[0].Hlc <= pendingVersion {
+			t.Fatal("successor HLC did not advance", after)
 		}
+		requireRecord(t, after.Before[0], "x", []byte("new"), 7, after.Before[0].Hlc)
+		requireRecord(t, after.Before[1], "y", []byte("new"), 7, after.Before[0].Hlc)
 		if _, err := a.Transact(t.Context(), Transaction{txGet("x")}); !errors.Is(err, ErrUnavailable) {
 			t.Fatal("isolated replica served an expired lease", err)
 		}
@@ -155,15 +165,21 @@ func TestServiceDiskRestart(t *testing.T) {
 		cfg.DataDir = filepath.Join(base, "tube-a")
 		a, stop := startMember(t, cfg, "a")
 		waitRoster(t, a, 1)
-		mustTx(t, a, Transaction{txPut("a", "persist"), txPut("b", "persist")})
+		first := mustTx(t, a, Transaction{txPut("a", "persist"), txPut("b", "persist"), txGet("a")}).Before[2]
+		// Delete the only record carrying a far-future timestamp before restart.
+		future := tube.PhysicalTime48() + 1<<48
+		last := mustTx(t, a, Transaction{{Put, "gone", &Value{Hlc: future}}, {Kind: Delete, Key: "gone"}}).Before[1]
 		stop()
 		cfg.DataDir = filepath.Join(base, "tube-b")
 		b, stop := startMember(t, cfg, "b")
 		defer stop()
 		waitRoster(t, b, 1)
 		out := mustTx(t, b, Transaction{txGet("a"), txGet("b")})
-		if !equal(out.Before[0], word("persist")) || !equal(out.Before[1], word("persist")) {
-			t.Fatal(out)
+		requireRecord(t, out.Before[0], "a", []byte("persist"), 7, first.Hlc)
+		requireRecord(t, out.Before[1], "b", []byte("persist"), 7, first.Hlc)
+		next := mustTx(t, b, Transaction{txPut("gone", "new"), txGet("gone")})
+		if next.Before[0] != nil || last.Hlc <= future || next.Before[1].Hlc <= last.Hlc {
+			t.Fatal("lost accepted clock across restart", next, last)
 		}
 	})
 }
@@ -182,7 +198,13 @@ func referenceStep(state, input, output any) []any {
 	}
 	before := []*Value{}
 	ok := true
-	for _, op := range input.(Transaction) {
+	for i, op := range input.(Transaction) {
+		if got.err == nil && i < len(got.res.Before) {
+			v := got.res.Before[i]
+			if v != nil && (v.Key != op.Key || v.Hlc <= 0) {
+				return nil
+			}
+		}
 		old := s[op.Key]
 		before = append(before, old)
 		switch op.Kind {
@@ -193,12 +215,12 @@ func referenceStep(state, input, output any) []any {
 		case Add:
 			sum := new(big.Int)
 			if old != nil {
-				sum.SetBytes(old.Bytes)
+				sum.SetBytes(old.Val)
 			}
-			sum.Add(sum, new(big.Int).SetBytes(op.Value.Bytes))
-			s[op.Key] = &Value{sum.Bytes(), op.Value.Vtyp}
+			sum.Add(sum, new(big.Int).SetBytes(op.Value.Val))
+			s[op.Key] = &Value{Val: sum.Bytes(), Vtyp: op.Value.Vtyp}
 		case Check:
-			if !equal(old, op.Value) {
+			if !matchesPayload(old, op.Value) {
 				ok = false
 				s = start
 			}
@@ -210,7 +232,7 @@ func referenceStep(state, input, output any) []any {
 	if errors.Is(got.err, ErrOutcomeUnknown) {
 		return []any{start, s}
 	}
-	if got.err == nil && got.res.Applied == ok && slices.EqualFunc(before, got.res.Before, equal) {
+	if got.err == nil && got.res.Applied == ok && slices.EqualFunc(before, got.res.Before, matchesPayload) {
 		return []any{s}
 	}
 	return nil
@@ -323,7 +345,7 @@ func runSchedule(t *testing.T, seed int64, steps int) {
 				case 1:
 					tx = Transaction{{Put, x, v}, {Put, y, v}}
 				case 2:
-					tx = Transaction{{Add, x, &Value{[]byte{1}, 7}}, txGet(y)}
+					tx = Transaction{{Add, x, &Value{Val: []byte{1}, Vtyp: 7}}, txGet(y)}
 				case 3:
 					tx = Transaction{{Check, x, nil}, {Put, y, v}}
 				default:
@@ -387,7 +409,9 @@ func runSchedule(t *testing.T, seed int64, steps int) {
 				history[i].Return = clock.Add(1)
 			}
 		}
-		model := porc.NondeterministicModel{Init: func() []any { return []any{map[string]*Value{}} }, Step: referenceStep, Equal: func(a, b any) bool { return maps.EqualFunc(a.(map[string]*Value), b.(map[string]*Value), equal) }}
+		model := porc.NondeterministicModel{Init: func() []any { return []any{map[string]*Value{}} }, Step: referenceStep, Equal: func(a, b any) bool {
+			return maps.EqualFunc(a.(map[string]*Value), b.(map[string]*Value), matchesPayload)
+		}}
 		if !porc.CheckOperations(model.ToModel(), history) {
 			t.Fatalf("nonlinearizable transaction history %+v", history)
 		}

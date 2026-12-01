@@ -18,7 +18,8 @@ import (
 const servicePrefix = "zeusdb-"
 
 const (
-	exchangeOp = iota + 1
+	// Older peers used operations 1 through 4 and dropped record timestamps.
+	exchangeOp = iota + 5
 	snapshotOp
 	replyOp
 	unavailableOp

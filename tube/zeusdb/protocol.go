@@ -37,6 +37,7 @@ type Roster struct {
 type Checkpoint struct {
 	Roster Roster
 	Keys   map[string]*Value
+	Clock  tube.HLC
 }
 type Change struct {
 	Key   string
@@ -46,6 +47,7 @@ type Slot struct {
 	Origin          string
 	Seq, Generation uint64
 	Patch           []Change
+	Clock           tube.HLC
 }
 type Ticket struct {
 	Origin string
@@ -83,6 +85,7 @@ type position struct {
 	seq    uint64
 }
 type machine struct {
+	clock                       tube.HLC // highest accepted write HLC, including deleted records
 	id, driver                  string
 	roster                      Roster
 	ids                         []string
@@ -106,12 +109,15 @@ type machine struct {
 func newMachine(id string, cp Checkpoint, disk *replicaStore, leased func() bool) *machine {
 	ids := slices.Sorted(maps.Keys(cp.Roster.Members))
 	m := &machine{
-		id: id, driver: ids[0], roster: cp.Roster, ids: ids, disk: disk, leased: leased,
+		clock: cp.Clock, id: id, driver: ids[0], roster: cp.Roster, ids: ids, disk: disk, leased: leased,
 		keys: make(map[string]*Value, len(cp.Keys)), stamp: make(map[string]position),
 		owners: make(map[string]string), seen: make(map[string]uint64), val: make(map[string]uint64),
 		journal: make(map[string]map[uint64]Slot), peers: make(map[string]Packet), completed: make(map[string]uint64),
 	}
-	maps.Copy(m.keys, cp.Keys)
+	for key, value := range cp.Keys {
+		m.keys[key] = value
+		m.clock = max(m.clock, value.Hlc)
+	}
 	return m
 }
 func (m *machine) owns(id string, keys []string) bool {
@@ -162,6 +168,7 @@ func (m *machine) install(s Slot) bool {
 		}
 		m.stamp[k] = position{s.Origin, s.Seq}
 	}
+	m.clock = max(m.clock, s.Clock)
 	m.seen[s.Origin] = s.Seq
 	return true
 }
@@ -190,7 +197,12 @@ func (m *machine) validate(origin string, hi uint64) bool {
 	return true
 }
 func (m *machine) issue(c *call) {
-	res, patch := evaluate(c.tx, c.keys, m.keys)
+	version, err := c.tx.writeVersion(m.clock)
+	if err != nil {
+		c.result <- callResult{err: err}
+		return
+	}
+	res, patch := evaluate(c.tx, c.keys, m.keys, version)
 	if c.readOnly {
 		m.answer(c, res)
 		return
@@ -200,7 +212,10 @@ func (m *machine) issue(c *call) {
 		c.result <- callResult{err: m.err}
 		return
 	}
-	s := Slot{Origin: m.id, Seq: m.seen[m.id] + 1, Generation: generation(m.mark)}
+	if !res.Applied {
+		version = 0
+	}
+	s := Slot{Clock: version, Origin: m.id, Seq: m.seen[m.id] + 1, Generation: generation(m.mark)}
 	for _, k := range c.keys {
 		s.Patch = append(s.Patch, Change{k, patch[k]})
 	}

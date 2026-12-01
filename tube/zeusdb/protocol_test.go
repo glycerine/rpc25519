@@ -14,7 +14,7 @@ import (
 	"github.com/glycerine/yogadb"
 )
 
-func word(s string) *Value { return &Value{[]byte(s), 7} }
+func word(s string) *Value { return &Value{Val: []byte(s), Vtyp: 7} }
 func txPut(k, v string) Op { return Op{Put, k, word(v)} }
 func txGet(k string) Op    { return Op{Kind: Get, Key: k} }
 func testRoster(ids ...string) Roster {
@@ -25,7 +25,7 @@ func testRoster(ids ...string) Roster {
 	return v
 }
 func cluster(ids ...string) []*machine {
-	cp := Checkpoint{testRoster(ids...), map[string]*Value{}}
+	cp := Checkpoint{Roster: testRoster(ids...)}
 	var out []*machine
 	for _, id := range ids {
 		out = append(out, newMachine(id, cp, nil, func() bool { return true }))
@@ -72,20 +72,20 @@ func complete(t *testing.T, nodes []*machine, c *call) Result {
 func TestTransactions(t *testing.T) {
 	ms := cluster("a", "b", "c")
 	out := complete(t, ms, submit(t, ms[1], Transaction{txPut("x", "1"), txGet("x"), txPut("y", "2")}))
-	if !out.Applied || out.Before[0] != nil || !equal(out.Before[1], word("1")) {
+	if !out.Applied || out.Before[0] != nil || !matchesPayload(out.Before[1], word("1")) {
 		t.Fatal(out)
 	}
-	bad := complete(t, ms, submit(t, ms[2], Transaction{txPut("x", "lost"), {Check, "y", &Value{[]byte("2"), 8}}, txPut("z", "lost")}))
+	bad := complete(t, ms, submit(t, ms[2], Transaction{txPut("x", "lost"), {Check, "y", &Value{Val: []byte("2"), Vtyp: 8}}, txPut("z", "lost")}))
 	if bad.Applied || len(bad.Before) != 2 {
 		t.Fatal(bad)
 	}
 	out = complete(t, ms, submit(t, ms[0], Transaction{txGet("x"), txGet("y"), txGet("z")}))
-	if !equal(out.Before[0], word("1")) || !equal(out.Before[1], word("2")) || out.Before[2] != nil {
+	if !matchesPayload(out.Before[0], word("1")) || !matchesPayload(out.Before[1], word("2")) || out.Before[2] != nil {
 		t.Fatal(out)
 	}
 	complete(t, ms, submit(t, ms[1], Transaction{txPut("empty", ""), {Kind: Delete, Key: "x"}}))
 	out = complete(t, ms, submit(t, ms[2], Transaction{txGet("x"), txGet("empty")}))
-	if out.Before[0] != nil || !equal(out.Before[1], word("")) {
+	if out.Before[0] != nil || !matchesPayload(out.Before[1], word("")) {
 		t.Fatal(out)
 	}
 	for _, tx := range []Transaction{nil, {{Kind: Kind(255)}}, {{Kind: Put}}, {{Get, "x", word("bogus")}}} {
@@ -128,7 +128,7 @@ func TestPipelinedCommitAndStalePackets(t *testing.T) {
 	if got := complete(t, ms, one); !got.Applied {
 		t.Fatal(got)
 	}
-	if got := complete(t, ms, two); !equal(got.Before[0], word("1")) {
+	if got := complete(t, ms, two); !matchesPayload(got.Before[0], word("1")) {
 		t.Fatal(got)
 	}
 	for range 6 {
@@ -168,11 +168,11 @@ func TestCrashDisk(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cp := Checkpoint{testRoster("a", "b"), map[string]*Value{}}
+		cp := Checkpoint{Roster: testRoster("a", "b")}
 		if err = d.install("a", cp); err != nil {
 			t.Fatal(err)
 		}
-		if err = d.accept(Slot{"a", 1, 0, []Change{{"x", word("both")}, {"y", word("both")}}}); err != nil {
+		if err = d.accept(Slot{Origin: "a", Seq: 1, Clock: 123, Patch: []Change{{"x", &Value{Key: "x", Val: []byte("both"), Vtyp: 7, Hlc: 123}}, {"y", &Value{Key: "y", Val: []byte("both"), Vtyp: 7, Hlc: 123}}}}); err != nil {
 			t.Fatal(err)
 		}
 		os.Exit(83) // lose the process before any ACK, VAL or clean close
@@ -195,8 +195,11 @@ func TestCrashDisk(t *testing.T) {
 		t.Fatal(snap, err)
 	}
 	keys, err := recoverCut(nil, []Snapshot{{Available: true, Uninstalled: true}, snap})
-	if err != nil || !equal(keys["x"], word("both")) || !equal(keys["y"], word("both")) {
-		t.Fatal(keys, err)
+	if err != nil || snap.Clock != 123 {
+		t.Fatal(snap.Clock, err)
+	}
+	for _, key := range []string{"x", "y"} {
+		requireRecord(t, keys[key], key, []byte("both"), 7, 123)
 	}
 	if err := d.validate("a", 0, 1); err != nil {
 		t.Fatal(err)
@@ -215,12 +218,12 @@ func TestCrashDisk(t *testing.T) {
 func TestUnionOfSurvivorPrefixes(t *testing.T) {
 	mk := func(o, k string) Snapshot {
 		v := word(o)
-		return Snapshot{Available: true, Keys: map[string]*Value{k: v}, Seen: map[string]uint64{o: 1}, Pending: []Slot{{o, 1, 0, []Change{{k, v}}}}}
+		return Snapshot{Available: true, Keys: map[string]*Value{k: v}, Seen: map[string]uint64{o: 1}, Pending: []Slot{{Origin: o, Seq: 1, Patch: []Change{{k, v}}}}}
 	}
 	a, b := mk("a", "x"), mk("b", "y")
 	for _, order := range [][]Snapshot{{a, b}, {b, a}} {
 		got, err := recoverCut(nil, order)
-		if err != nil || !maps.EqualFunc(got, map[string]*Value{"x": word("a"), "y": word("b")}, equal) {
+		if err != nil || !maps.EqualFunc(got, map[string]*Value{"x": word("a"), "y": word("b")}, matchesPayload) {
 			t.Fatal(got, err)
 		}
 	}
@@ -235,7 +238,7 @@ func TestRecheckLeaseAndCopyInput(t *testing.T) {
 	m.leased = func() bool { return live }
 	v := word("before")
 	c := submit(t, m, Transaction{{Put, "x", v}})
-	copy(v.Bytes, []byte("after!"))
+	copy(v.Val, []byte("after!"))
 	live = false
 	m.progress()
 	select {
@@ -247,7 +250,7 @@ func TestRecheckLeaseAndCopyInput(t *testing.T) {
 	if got := <-c.result; !errors.Is(got.err, ErrOutcomeUnknown) {
 		t.Fatal(got)
 	}
-	if !bytes.Equal(m.keys["x"].Bytes, []byte("before")) {
+	if !bytes.Equal(m.keys["x"].Val, []byte("before")) {
 		t.Fatal("caller changed durable proposal")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -264,20 +267,21 @@ func TestFailedDurableInstallCannotAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.close()
-	cp := Checkpoint{testRoster("a", "b"), map[string]*Value{"x": word("old")}}
+	cp := Checkpoint{Roster: testRoster("a", "b"), Keys: map[string]*Value{"x": {Key: "x", Val: []byte("old"), Vtyp: 7}}}
 	if err := d.install("b", cp); err != nil {
 		t.Fatal(err)
 	}
 	b := newMachine("b", cp, d, func() bool { return true })
 	// The first Put succeeds inside WriteTx. The second exceeds YogaDB's
 	// supported key size, so the transaction must roll back both data and slot.
-	s := Slot{"a", 1, 0, []Change{{"x", word("partial")}, {string(make([]byte, yogadb.MaxKeySize+1)), word("invalid")}}}
+	longKey := string(make([]byte, yogadb.MaxKeySize+1))
+	s := Slot{Origin: "a", Seq: 1, Patch: []Change{{"x", &Value{Key: "x", Val: []byte("partial")}}, {longKey, &Value{Key: longKey, Val: []byte("invalid")}}}}
 	b.receive(Packet{View: cp.Roster.View, From: "a", To: "b", Slots: []Slot{s}})
-	if b.err == nil || b.seen["a"] != 0 || !equal(b.keys["x"], word("old")) {
+	if b.err == nil || b.seen["a"] != 0 || !matchesPayload(b.keys["x"], word("old")) {
 		t.Fatalf("failed write accepted: error=%v seen=%v", b.err, b.seen)
 	}
 	snap, err := d.snapshot()
-	if err != nil || snap.Seen["a"] != 0 || len(snap.Pending) != 0 || !equal(snap.Keys["x"], word("old")) {
+	if err != nil || snap.Seen["a"] != 0 || len(snap.Pending) != 0 || !matchesPayload(snap.Keys["x"], word("old")) {
 		t.Fatalf("partial disk state %+v %v", snap, err)
 	}
 }

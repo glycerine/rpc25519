@@ -23,7 +23,7 @@ func TestPipelineTrace(t *testing.T) {
 	a, b := ms[0], ms[1]
 	for _, m := range ms {
 		for _, k := range []string{"x", "y"} {
-			m.keys[k] = &Value{[]byte{0}, 7}
+			m.keys[k] = &Value{Key: k, Val: []byte{0}, Vtyp: 7}
 		}
 	}
 	type observation struct {
@@ -44,7 +44,7 @@ func TestPipelineTrace(t *testing.T) {
 			r.Accepted = m.seen["a"]
 			r.Validated = m.val["a"]
 			for j, k := range []string{"x", "y"} {
-				r.Values[j] = int(m.keys[k].Bytes[0])
+				r.Values[j] = int(m.keys[k].Val[0])
 				r.Ready[j] = m.readable([]string{k})
 			}
 		}
@@ -56,7 +56,7 @@ func TestPipelineTrace(t *testing.T) {
 		}
 	}
 	record("init")
-	delta := &Value{[]byte{1}, 7}
+	delta := &Value{Val: []byte{1}, Vtyp: 7}
 	calls = append(calls, submit(t, a, Transaction{{Add, "x", delta}, {Add, "y", delta}}))
 	record("issue-both")
 	calls = append(calls, submit(t, a, Transaction{{Add, "y", delta}}))

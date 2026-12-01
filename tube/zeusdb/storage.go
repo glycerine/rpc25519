@@ -25,13 +25,15 @@ type diskView struct {
 	Roster                     Roster
 	// Joined records incarnations that opened this store and never installed
 	// a view. A crash can occur between Tube publication and local installation.
-	Joined []string
+	Joined        []string
+	StampedValues bool // k rows carry an eight-byte origin HLC before the payload
 }
 
 type replicaStore struct {
-	db   *yogadb.FlexDB
-	lock io.Closer
-	view diskView
+	clock tube.HLC
+	db    *yogadb.FlexDB
+	lock  io.Closer
+	view  diskView
 }
 
 func dataPath(m *tube.RMember) (string, error) {
@@ -144,6 +146,16 @@ func openStore(id, path, cluster, tablespace string, noDisk bool) (store *replic
 	} else if d.db.Len() != 0 {
 		return nil, errors.New("ZeusDB header missing")
 	}
+	raw, found, _, _, err = d.db.Get("clock")
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		if len(raw) != 8 {
+			return nil, errors.New("invalid ZeusDB clock")
+		}
+		d.clock = tube.HLC(binary.BigEndian.Uint64(raw))
+	}
 	d.view.Joined = append(d.view.Joined, id)
 	if err = d.db.Update(func(tx *yogadb.WriteTx) error { return putEncoded(tx, "view", d.view) }); err != nil {
 		return nil, err
@@ -175,14 +187,37 @@ func (d *replicaStore) close() {
 func slotKey(o string, j uint64) string {
 	return "j" + o + string(binary.BigEndian.AppendUint64(nil, j))
 }
+
+// The row key and native Vtyp hold two fields of Value. YogaDB assigns its
+// own local HLC on Put, so encode the owner's HLC alongside the payload.
+func putValue(tx *yogadb.WriteTx, key string, v *Value) error {
+	if v.Key != key {
+		return fmt.Errorf("ZeusDB record key %q differs from row key %q", v.Key, key)
+	}
+	buf := make([]byte, 8, 8+len(v.Val))
+	binary.BigEndian.PutUint64(buf, uint64(v.Hlc))
+	_, err := tx.Put("k"+key, append(buf, v.Val...), v.Vtyp)
+	return err
+}
+
+func putClock(tx *yogadb.WriteTx, clock tube.HLC) error {
+	_, err := tx.Put("clock", binary.BigEndian.AppendUint64(nil, uint64(clock)), 0)
+	return err
+}
+
 func (d *replicaStore) accept(s Slot) error {
-	return d.db.Update(func(tx *yogadb.WriteTx) error {
+	err := d.db.Update(func(tx *yogadb.WriteTx) error {
 		for _, c := range s.Patch {
 			if c.Value == nil {
 				if err := tx.Delete("k" + c.Key); err != nil {
 					return err
 				}
-			} else if _, err := tx.Put("k"+c.Key, c.Value.Bytes, c.Value.Vtyp); err != nil {
+			} else if err := putValue(tx, c.Key, c.Value); err != nil {
+				return err
+			}
+		}
+		if s.Clock > d.clock {
+			if err := putClock(tx, s.Clock); err != nil {
 				return err
 			}
 		}
@@ -192,6 +227,10 @@ func (d *replicaStore) accept(s Slot) error {
 		_, err := tx.Put("p"+s.Origin, binary.BigEndian.AppendUint64(nil, s.Seq), 0)
 		return err
 	})
+	if err == nil {
+		d.clock = max(d.clock, s.Clock)
+	}
+	return err
 }
 func (d *replicaStore) validate(origin string, lo, hi uint64) error {
 	return d.db.Update(func(tx *yogadb.WriteTx) error {
@@ -210,15 +249,20 @@ type Snapshot struct {
 	Keys                   map[string]*Value
 	Seen                   map[string]uint64
 	Pending                []Slot
+	Clock                  tube.HLC
 }
 
 func (d *replicaStore) snapshot() (Snapshot, error) {
-	snap := Snapshot{Available: true, Keys: map[string]*Value{}, Seen: map[string]uint64{}}
+	snap := Snapshot{Clock: d.clock, Available: true, Keys: map[string]*Value{}, Seen: map[string]uint64{}}
 	err := d.db.View(func(tx *yogadb.ReadOnlyTx) error {
 		var scanErr error
 		tx.AscendRange("j", "k", func(k string, b []byte, _ uint64, _ yogadb.HLC) bool {
 			var s Slot
-			scanErr = decode(b, &s)
+			if d.view.StampedValues {
+				scanErr = decode(b, &s)
+			} else {
+				s, scanErr = decodeLegacySlot(b)
+			}
 			if scanErr != nil {
 				return false
 			}
@@ -233,9 +277,22 @@ func (d *replicaStore) snapshot() (Snapshot, error) {
 			return scanErr
 		}
 		tx.AscendRange("k", "l", func(k string, b []byte, t uint64, _ yogadb.HLC) bool {
-			snap.Keys[k[1:]] = &Value{bytes.Clone(b), t}
+			var version tube.HLC
+			if d.view.StampedValues {
+				if len(b) < 8 {
+					scanErr = fmt.Errorf("missing HLC in ZeusDB record %q", k[1:])
+					return false
+				}
+				version = tube.HLC(binary.BigEndian.Uint64(b))
+				b = b[8:]
+			}
+			key := k[1:]
+			snap.Keys[key] = &Value{Key: key, Val: bytes.Clone(b), Hlc: version, Vtyp: t}
 			return true
 		})
+		if scanErr != nil {
+			return scanErr
+		}
 		tx.AscendRange("p", "q", func(k string, b []byte, _ uint64, _ yogadb.HLC) bool {
 			if len(b) != 8 {
 				scanErr = errors.New("invalid ZeusDB watermark")
@@ -249,7 +306,7 @@ func (d *replicaStore) snapshot() (Snapshot, error) {
 	return snap, err
 }
 func (d *replicaStore) install(id string, cp Checkpoint) error {
-	v := diskView{Cluster: d.view.Cluster, Tablespace: d.view.Tablespace, Owner: id, Roster: cp.Roster}
+	v := diskView{StampedValues: true, Cluster: d.view.Cluster, Tablespace: d.view.Tablespace, Owner: id, Roster: cp.Roster}
 	err := d.db.Update(func(tx *yogadb.WriteTx) error {
 		// Clear(true) changes YogaDB's rollback baseline. Individual Deletes
 		// keep the old view recoverable until this transaction commits.
@@ -270,13 +327,17 @@ func (d *replicaStore) install(id string, cp Checkpoint) error {
 			if v == nil {
 				return errors.New("invalid nil checkpoint value")
 			}
-			if _, err := tx.Put("k"+k, v.Bytes, v.Vtyp); err != nil {
+			if err := putValue(tx, k, v); err != nil {
 				return err
 			}
+		}
+		if err := putClock(tx, cp.Clock); err != nil {
+			return err
 		}
 		return putEncoded(tx, "view", v)
 	})
 	if err == nil {
+		d.clock = cp.Clock
 		d.view = v
 	}
 	return err
