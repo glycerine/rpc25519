@@ -59,6 +59,12 @@ On Go 1.24.3 or Go 1.25, the synctest tests
 run with `GOEXPERIMENT=synctest go test -v`;
 or `GOEXPERIMENT=synctest go test -v -race`.
 
+### Launching databases from tup
+
+Run `launch zeus` or `launch hermes` at the `tup` prompt. The leader sends the request to its current, connected voters and non-voting shadows. Each recipient remembers its selection in its own Tube data directory and resumes those services after a restart. A new node or one that was offline needs a subsequent explicit launch. Repeating a command includes newly eligible nodes and preserves existing services.
+
+A successful reply means the selected nodes acknowledged their local launch requests. Run `tubels` to see the services actually launched on each responding node. Each service inherits its host's Tube configuration, binds its own rpc25519 listener and advertises its address through Tube membership. By default its YogaDB directory sits beside the host's `tube.yogadb`. A service can accept client work once its membership lease is active.
+
 ### Exploring ZeusDB and Hermes
 
 Install the two clients from the repository root with `go install ./tube/cmd/zup ./tube/cmd/hermup`. Run `zup node.cfg` for ZeusDB or `hermup node.cfg` for Hermes. Both accept the same zlisp Tube configuration as the data node. Without an argument they load `zup.default.cfg` or `hermup.default.cfg` from the Tube config directory. They discover a running database member through Tube. To choose one directly, pass `-addr host:port` before the configuration path. The database server must include support for the client circuit.

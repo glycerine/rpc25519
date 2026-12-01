@@ -6311,7 +6311,7 @@ func (z *Inspection) DecodeMsg(dc *msgp.Reader) (err error) {
 
 	var field []byte
 	_ = field
-	const maxFields100zgensym_8df0a91a1f250219_101 = 32
+	const maxFields100zgensym_8df0a91a1f250219_101 = 33
 
 	// -- templateDecodeMsg starts here--
 	var totalEncodedFields100zgensym_8df0a91a1f250219_101 uint32
@@ -6890,6 +6890,12 @@ doneWithStruct100zgensym_8df0a91a1f250219_101:
 				}
 				z.CktAuditByCID[zgensym_8df0a91a1f250219_98] = zgensym_8df0a91a1f250219_99
 			}
+		case "ServersLaunched_zid32_u32":
+			found100zgensym_8df0a91a1f250219_101[32] = true
+			z.ServersLaunched, err = dc.ReadUint32()
+			if err != nil {
+				return
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -6913,16 +6919,16 @@ doneWithStruct100zgensym_8df0a91a1f250219_101:
 }
 
 // fields of Inspection
-var decodeMsgFieldOrder100zgensym_8df0a91a1f250219_101 = []string{"CktReplica_zid00_map", "CktReplicaByName_zid01_map", "CktAll_zid02_map", "CktAllByName_zid03_map", "Peers_zid04_map", "WaitingAtLeader_zid05_map", "WaitingAtFollow_zid06_map", "Role_zid07_rct", "State_zid08_ptr", "CurrentLeaderName_zid09_str", "CurrentLeaderID_zid10_str", "CurrentLeaderURL_zid11_str", "CurrentLeaderTerm_zid12_i64", "ElectionCount_zid13_int", "LastLeaderActiveStepDown_zid14_tim", "Cfg_zid15_rct", "MC_zid16_ptr", "ResponderPeerID_zid17_str", "ResponderPeerURL_zid18_str", "ResponderName_zid19_str", "LastLogIndex_zid20_i64", "LastLogTerm_zid21_i64", "LastLogLeaderName_zid22_str", "LastLogTicketOp_zid23_rct", "LogIndexBaseC_zid24_i64", "ShadowReplicas_zid25_ptr", "Known_zid26_map", "CurrentLeaderFirstObservedTm_zid27_tim", "Minimal_zid28_boo", "Hostname_zid29_str", "PID_zid30_str", "CktAuditByCID_zid31_map"}
+var decodeMsgFieldOrder100zgensym_8df0a91a1f250219_101 = []string{"CktReplica_zid00_map", "CktReplicaByName_zid01_map", "CktAll_zid02_map", "CktAllByName_zid03_map", "Peers_zid04_map", "WaitingAtLeader_zid05_map", "WaitingAtFollow_zid06_map", "Role_zid07_rct", "State_zid08_ptr", "CurrentLeaderName_zid09_str", "CurrentLeaderID_zid10_str", "CurrentLeaderURL_zid11_str", "CurrentLeaderTerm_zid12_i64", "ElectionCount_zid13_int", "LastLeaderActiveStepDown_zid14_tim", "Cfg_zid15_rct", "MC_zid16_ptr", "ResponderPeerID_zid17_str", "ResponderPeerURL_zid18_str", "ResponderName_zid19_str", "LastLogIndex_zid20_i64", "LastLogTerm_zid21_i64", "LastLogLeaderName_zid22_str", "LastLogTicketOp_zid23_rct", "LogIndexBaseC_zid24_i64", "ShadowReplicas_zid25_ptr", "Known_zid26_map", "CurrentLeaderFirstObservedTm_zid27_tim", "Minimal_zid28_boo", "Hostname_zid29_str", "PID_zid30_str", "CktAuditByCID_zid31_map", "ServersLaunched_zid32_u32"}
 
-var decodeMsgFieldSkip100zgensym_8df0a91a1f250219_101 = []bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false}
+var decodeMsgFieldSkip100zgensym_8df0a91a1f250219_101 = []bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false}
 
 // fieldsNotEmpty supports omitempty tags
 func (z *Inspection) fieldsNotEmpty(isempty []bool) uint32 {
 	if len(isempty) == 0 {
-		return 32
+		return 33
 	}
-	var fieldsInUse uint32 = 32
+	var fieldsInUse uint32 = 33
 	isempty[0] = (len(z.CktReplica) == 0) // string, omitempty
 	if isempty[0] {
 		fieldsInUse--
@@ -7051,6 +7057,10 @@ func (z *Inspection) fieldsNotEmpty(isempty []bool) uint32 {
 	if isempty[31] {
 		fieldsInUse--
 	}
+	isempty[32] = (z.ServersLaunched == 0) // number, omitempty
+	if isempty[32] {
+		fieldsInUse--
+	}
 
 	return fieldsInUse
 }
@@ -7062,7 +7072,7 @@ func (z *Inspection) EncodeMsg(en *msgp.Writer) (err error) {
 	}
 
 	// honor the omitempty tags
-	var empty_zgensym_8df0a91a1f250219_113 [32]bool
+	var empty_zgensym_8df0a91a1f250219_113 [33]bool
 	fieldsInUse_zgensym_8df0a91a1f250219_114 := z.fieldsNotEmpty(empty_zgensym_8df0a91a1f250219_113[:])
 
 	// map header
@@ -7609,6 +7619,18 @@ func (z *Inspection) EncodeMsg(en *msgp.Writer) (err error) {
 		}
 	}
 
+	if !empty_zgensym_8df0a91a1f250219_113[32] {
+		// write "ServersLaunched_zid32_u32"
+		err = en.Append(0xb9, 0x53, 0x65, 0x72, 0x76, 0x65, 0x72, 0x73, 0x4c, 0x61, 0x75, 0x6e, 0x63, 0x68, 0x65, 0x64, 0x5f, 0x7a, 0x69, 0x64, 0x33, 0x32, 0x5f, 0x75, 0x33, 0x32)
+		if err != nil {
+			return err
+		}
+		err = en.WriteUint32(z.ServersLaunched)
+		if err != nil {
+			return
+		}
+	}
+
 	return
 }
 
@@ -7621,7 +7643,7 @@ func (z *Inspection) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 
 	// honor the omitempty tags
-	var empty [32]bool
+	var empty [33]bool
 	fieldsInUse := z.fieldsNotEmpty(empty[:])
 	o = msgp.AppendMapHeader(o, fieldsInUse)
 
@@ -7922,6 +7944,12 @@ func (z *Inspection) MarshalMsg(b []byte) (o []byte, err error) {
 		}
 	}
 
+	if !empty[32] {
+		// string "ServersLaunched_zid32_u32"
+		o = append(o, 0xb9, 0x53, 0x65, 0x72, 0x76, 0x65, 0x72, 0x73, 0x4c, 0x61, 0x75, 0x6e, 0x63, 0x68, 0x65, 0x64, 0x5f, 0x7a, 0x69, 0x64, 0x33, 0x32, 0x5f, 0x75, 0x33, 0x32)
+		o = msgp.AppendUint32(o, z.ServersLaunched)
+	}
+
 	return
 }
 
@@ -7940,7 +7968,7 @@ func (z *Inspection) UnmarshalMsgWithCfg(bts []byte, cfg *msgp.RuntimeConfig) (o
 
 	var field []byte
 	_ = field
-	const maxFields115zgensym_8df0a91a1f250219_116 = 32
+	const maxFields115zgensym_8df0a91a1f250219_116 = 33
 
 	// -- templateUnmarshalMsg starts here--
 	var totalEncodedFields115zgensym_8df0a91a1f250219_116 uint32
@@ -8647,6 +8675,13 @@ doneWithStruct115zgensym_8df0a91a1f250219_116:
 					z.CktAuditByCID[zgensym_8df0a91a1f250219_98] = zgensym_8df0a91a1f250219_99
 				}
 			}
+		case "ServersLaunched_zid32_u32":
+			found115zgensym_8df0a91a1f250219_116[32] = true
+			z.ServersLaunched, bts, err = nbs.ReadUint32Bytes(bts)
+
+			if err != nil {
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -8670,9 +8705,9 @@ doneWithStruct115zgensym_8df0a91a1f250219_116:
 }
 
 // fields of Inspection
-var unmarshalMsgFieldOrder115zgensym_8df0a91a1f250219_116 = []string{"CktReplica_zid00_map", "CktReplicaByName_zid01_map", "CktAll_zid02_map", "CktAllByName_zid03_map", "Peers_zid04_map", "WaitingAtLeader_zid05_map", "WaitingAtFollow_zid06_map", "Role_zid07_rct", "State_zid08_ptr", "CurrentLeaderName_zid09_str", "CurrentLeaderID_zid10_str", "CurrentLeaderURL_zid11_str", "CurrentLeaderTerm_zid12_i64", "ElectionCount_zid13_int", "LastLeaderActiveStepDown_zid14_tim", "Cfg_zid15_rct", "MC_zid16_ptr", "ResponderPeerID_zid17_str", "ResponderPeerURL_zid18_str", "ResponderName_zid19_str", "LastLogIndex_zid20_i64", "LastLogTerm_zid21_i64", "LastLogLeaderName_zid22_str", "LastLogTicketOp_zid23_rct", "LogIndexBaseC_zid24_i64", "ShadowReplicas_zid25_ptr", "Known_zid26_map", "CurrentLeaderFirstObservedTm_zid27_tim", "Minimal_zid28_boo", "Hostname_zid29_str", "PID_zid30_str", "CktAuditByCID_zid31_map"}
+var unmarshalMsgFieldOrder115zgensym_8df0a91a1f250219_116 = []string{"CktReplica_zid00_map", "CktReplicaByName_zid01_map", "CktAll_zid02_map", "CktAllByName_zid03_map", "Peers_zid04_map", "WaitingAtLeader_zid05_map", "WaitingAtFollow_zid06_map", "Role_zid07_rct", "State_zid08_ptr", "CurrentLeaderName_zid09_str", "CurrentLeaderID_zid10_str", "CurrentLeaderURL_zid11_str", "CurrentLeaderTerm_zid12_i64", "ElectionCount_zid13_int", "LastLeaderActiveStepDown_zid14_tim", "Cfg_zid15_rct", "MC_zid16_ptr", "ResponderPeerID_zid17_str", "ResponderPeerURL_zid18_str", "ResponderName_zid19_str", "LastLogIndex_zid20_i64", "LastLogTerm_zid21_i64", "LastLogLeaderName_zid22_str", "LastLogTicketOp_zid23_rct", "LogIndexBaseC_zid24_i64", "ShadowReplicas_zid25_ptr", "Known_zid26_map", "CurrentLeaderFirstObservedTm_zid27_tim", "Minimal_zid28_boo", "Hostname_zid29_str", "PID_zid30_str", "CktAuditByCID_zid31_map", "ServersLaunched_zid32_u32"}
 
-var unmarshalMsgFieldSkip115zgensym_8df0a91a1f250219_116 = []bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false}
+var unmarshalMsgFieldSkip115zgensym_8df0a91a1f250219_116 = []bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false}
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *Inspection) Msgsize() (s int) {
@@ -8781,6 +8816,7 @@ func (z *Inspection) Msgsize() (s int) {
 			s += msgp.StringPrefixSize + len(zgensym_8df0a91a1f250219_98) + msgp.StringPrefixSize + len(zgensym_8df0a91a1f250219_99)
 		}
 	}
+	s += 26 + msgp.Uint32Size
 	return
 }
 func (z *Inspection) Gstring() (r string) {
@@ -8817,6 +8853,7 @@ func (z *Inspection) Gstring() (r string) {
 	r += fmt.Sprintf("                    Hostname: \"%v\",\n", z.Hostname)
 	r += fmt.Sprintf("                         PID: \"%v\",\n", z.PID)
 	r += fmt.Sprintf("               CktAuditByCID: %v,\n", z.CktAuditByCID)
+	r += fmt.Sprintf("             ServersLaunched: %v,\n", z.ServersLaunched)
 	r += "}\n"
 	return
 }

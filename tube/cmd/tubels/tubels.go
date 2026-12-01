@@ -9,6 +9,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -139,25 +140,7 @@ https://github.com/glycerine/rpc25519/blob/41cdfa8b5f81a35e0b7e59f44785b61d7ad85
 
 	fmt.Printf("contacted:\n")
 	for _, insp := range sortByName(contacted) {
-		fmt.Printf(`%v %v  (lead: '%v')
-   LastLog:{Term: '%v'; Index: '%v'; LeaderName: '%v'; TicketOp: %v}
-   LogIndexBaseC: %v      Hostname: %v    PID: %v
-   MC: %v   ShadowReplicas: %v   URL: %v%v
-`, insp.ResponderName, insp.Role, insp.CurrentLeaderName,
-			insp.LastLogTerm,
-			insp.LastLogIndex,
-			insp.LastLogLeaderName,
-			insp.LastLogTicketOp,
-			insp.LogIndexBaseC,
-
-			insp.Hostname,
-			insp.PID,
-
-			insp.MC,
-			insp.ShadowReplicas,
-			insp.ResponderPeerURL,
-			haveCircuitsTo(insp, cmdCfg.CktTo, cmdCfg.CktTo2),
-		)
+		printServer(os.Stdout, insp, cmdCfg.CktTo, cmdCfg.CktTo2)
 	}
 	pp("tubels using leaderName = '%v'; leaderURL='%v'; err='%v'", leaderName, leaderURL, err)
 
@@ -261,4 +244,29 @@ func haveCircuitsTo(insp *tube.Inspection, show, show2 bool) (cktTo string) {
 		cktTo += fmt.Sprintf("       [%02d] %v\n", i, nm)
 	}
 	return
+}
+
+func printServer(out io.Writer, insp *tube.Inspection, show, show2 bool) {
+	fmt.Fprintf(out, `%v %v  (lead: '%v')
+   LastLog:{Term: '%v'; Index: '%v'; LeaderName: '%v'; TicketOp: %v}
+   LogIndexBaseC: %v      Hostname: %v    PID: %v
+   MC: %v   ShadowReplicas: %v   URL: %v%v
+`, insp.ResponderName, insp.Role, insp.CurrentLeaderName,
+		insp.LastLogTerm,
+		insp.LastLogIndex,
+		insp.LastLogLeaderName,
+		insp.LastLogTicketOp,
+		insp.LogIndexBaseC,
+
+		insp.Hostname,
+		insp.PID,
+
+		insp.MC,
+		insp.ShadowReplicas,
+		insp.ResponderPeerURL,
+		haveCircuitsTo(insp, show, show2),
+	)
+	if names := insp.LaunchedServerNames(); len(names) > 0 {
+		fmt.Fprintf(out, "   servers launched: %s\n", strings.Join(names, ", "))
+	}
 }

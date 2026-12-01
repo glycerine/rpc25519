@@ -460,6 +460,9 @@ const (
 	PruneRedundantCircuitReq       int = 19
 	PARQueryMsg                    int = 20
 	PARReplyMsg                    int = 21
+	LaunchClusterReq               int = 22
+	LaunchLocalReq                 int = 23
+	LaunchReply                    int = 24
 
 	// PAR means the leader must get log
 	// information from followers, but actually
@@ -510,6 +513,12 @@ func msgop(o int) string {
 		return "ReliableMemberHeartBeatToCzar"
 	case PruneRedundantCircuitReq: // 19
 		return "PruneRedundantCircuitReq"
+	case LaunchClusterReq:
+		return "LaunchClusterReq"
+	case LaunchLocalReq:
+		return "LaunchLocalReq"
+	case LaunchReply:
+		return "LaunchReply"
 	case PARQueryMsg:
 		return "PARQuery"
 	case PARReplyMsg:
@@ -684,6 +693,7 @@ type TubeConfig struct {
 	testNum     int
 	// Runs on each replica's event loop when it applies a user-defined command.
 	testApplyUserDefinedOp func(*TubeNode, *Ticket)
+	runDatabase            DatabaseRunner
 
 	deadOnStartCount int // test 024 need 2 nodes, only have 1 started.
 
@@ -1107,9 +1117,19 @@ func (s *TubeNode) Start(
 
 	//vv("%v about to enter for/select loop. nextElection timeout '%v'; MC=%v ; cfg.Node2Addr = '%v'", s.me(), time.Until(s.nextElection), s.state.MC, s.cfg.Node2Addr)
 
+	if s.PeerServiceName == TUBE_REPLICA && s.cfg.runDatabase != nil {
+		if err := s.initDatabaseLaunches(ctx0); err != nil {
+			alwaysPrintf("%s: loading local database launches: %v", s.name, err)
+			return err
+		}
+		defer s.databases.stop()
+	}
 	var loopPrevBeg, loopCurBeg time.Time
 	for i := 0; ; i++ {
 
+		if s.databases.desired&^s.databases.started != 0 {
+			s.startRequestedDatabases()
+		}
 		// detect slow loop operations.
 		// no, this is just measing time between events!
 		// _not_ how long processing took!
@@ -1207,6 +1227,8 @@ s.nextElection='%v' < shouldHaveElectTO '%v'`,
 			parRecovery = s.par.tick
 		}
 		select {
+		case req := <-s.localLaunchCh:
+			s.dispatchLaunch(req)
 		case <-s.hupRequestCIDsCh:
 			s.handleHUPLoggingCIDs()
 		case <-parRecovery:
@@ -1259,6 +1281,7 @@ s.nextElection='%v' < shouldHaveElectTO '%v'`,
 		case <-s.Halt.ReqStop.Chan:
 			//s.ay("%v shutdown initiated, s.Halt.ReqStop seen", s.me())
 			//vv("%v shutdown initiated, s.Halt.ReqStop seen", s.me())
+			s.databases.stop()
 			s.shutdown()
 			return rpc.ErrHaltRequested
 			//return ErrShutDown
@@ -1787,6 +1810,8 @@ func (s *TubeNode) handleArrivingFrag(frag *rpc.Fragment, ckt *rpc.Circuit) erro
 
 	//now := time.Now()
 	switch frag.FragOp {
+	case LaunchClusterReq, LaunchLocalReq, LaunchReply:
+		s.handleLaunch(frag, ckt)
 	case PARQueryMsg, PARReplyMsg:
 		s.parHandle(frag, ckt)
 
@@ -3187,7 +3212,9 @@ func (s *RaftState) clone() (clon *RaftState) {
 
 // TubeNode represents a single node in the Arb cluster
 type TubeNode struct {
-	cfg TubeConfig
+	databases     databaseLaunches
+	localLaunchCh chan localLaunch
+	cfg           TubeConfig
 
 	Ctx context.Context `msg:"-"` // from s.MyPeer.Ctx once available
 
@@ -4641,6 +4668,7 @@ func NewTubeNode(name string, cfg *TubeConfig) *TubeNode {
 	//s.startupNodeUrlSafeCh = make(chan struct{})
 	s.startupNodeUrlSafeCh = idem.NewIdemCloseChan()
 
+	s.localLaunchCh = make(chan localLaunch)
 	s.state = s.newRaftState()
 
 	if s.cfg.DataDir == "" {
@@ -4775,14 +4803,19 @@ func (s *TubeNode) InitAndStart() error {
 	s.Srv = rpc.NewServer(s.srvname, s.cfg.RpcCfg)
 
 	serverAddr, err := s.Srv.Start()
-	panicOn(err)
+	if err != nil {
+		return err
+	}
 	s.rpcServerAddr = serverAddr
 	//vv("%v started srv at '%v'", s.name, serverAddr)
 	// ??? usually just before rpc.NewClient()
 	//cfg.ClientDialToHostPort = serverAddr.String()
 
 	err = s.Srv.PeerAPI.RegisterPeerServiceFunc(string(s.PeerServiceName), s.Start)
-	panicOn(err)
+	if err != nil {
+		s.Srv.Close()
+		return err
+	}
 
 	// coordinated shutdown
 	// try having Cluster own instead?
@@ -4791,7 +4824,10 @@ func (s *TubeNode) InitAndStart() error {
 	// racy so try not to touch 's' now, the Start() goro has it!
 	var peerServiceNameVersion string = binVersion
 	_, err = s.Srv.PeerAPI.StartLocalPeer(context.Background(), string(s.PeerServiceName), peerServiceNameVersion, nil, s.name, true)
-	panicOn(err)
+	if err != nil {
+		s.Srv.Close()
+		return err
+	}
 
 	// to avoid racing on reading s.URL and PeerID to wire
 	// up the grid, wait for startupNodeUrlSafeCh to be closed.
@@ -4860,6 +4896,7 @@ func (s *TubeNode) inspectHandler(ins *Inspection) {
 	minimize := ins.Minimal
 
 	ins.Cfg = s.cfg
+	ins.ServersLaunched = s.databases.running.Load()
 	ins.LastLogIndex = s.lastLogIndex()
 	ins.LastLogTerm = s.lastLogTerm()
 	if s.wal != nil {
@@ -5339,7 +5376,8 @@ type Inspection struct {
 	Hostname string `zid:"29"`
 	PID      string `zid:"30"`
 
-	CktAuditByCID map[string]string `zid:"31"`
+	CktAuditByCID   map[string]string `zid:"31"`
+	ServersLaunched uint32            `zid:"32"`
 
 	// internal use only. tests/users call TubeNode.Inpsect()
 	done chan struct{}

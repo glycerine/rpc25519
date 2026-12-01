@@ -112,6 +112,7 @@ func main() {
 	}
 
 	// see tube/tubecmd.go
+	cfg.SetDatabaseRunner(runDatabase)
 	cfg.RunTubeServiceMain(cmdCfg)
 }
 

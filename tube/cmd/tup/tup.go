@@ -181,7 +181,9 @@ func main() {
 		table = cfg.TupDefaultTable
 	}
 	fmt.Printf(`tup: the tube updater; use tup -v for diagnostics.
-commands: ,,                 : show all keys from current table
+commands: launch zeus        : launch ZeusDB on Tube voters and shadows
+          launch hermes      : launch Hermes on Tube voters and shadows
+          ,,                 : show all keys from current table
           .key               : read key from current table
           key                : read key from current table (if not keyword)
           !key newval        : write newval to key in current table
@@ -202,7 +204,7 @@ commands: ,,                 : show all keys from current table
           newtable table     : make a new table
           cas key old new    : if key holds old, replace old with new (compare and swap).
 
-keywords: cas, newtable, rmtable, use, mv, ls, show, del
+keywords: launch, cas, newtable, rmtable, use, mv, ls, show, del
 
 `)
 repl:
@@ -224,6 +226,21 @@ repl:
 		//pp("line '%v' -> args '%#v'", line, args)
 
 		if len(args) == 0 {
+			continue repl
+		}
+
+		if args[0] == "launch" {
+			if len(args) != 2 {
+				fmt.Println("usage: launch zeus | launch hermes")
+				continue repl
+			}
+			err := sess.Launch(ctx, args[1])
+			if err != nil {
+				fmt.Printf("launch: %v\n", err)
+				sess = needNewSess(sess, err)
+			} else {
+				fmt.Printf("launch %s acknowledged\n", args[1])
+			}
 			continue repl
 		}
 

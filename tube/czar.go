@@ -954,22 +954,26 @@ func NewRMember(tableSpace string, cfg *TubeConfig) (rm *RMember) {
 // Start elects a Czar and manages the RMember's membership
 // in the TableSpace.
 func (membr *RMember) Start() {
-	go membr.start()
+	go func() { panicOn(membr.StartAndWait()) }()
 }
 
-func (membr *RMember) start() {
+// StartAndWait returns after this member has a listening Tube client and
+// initialized membership channels, or returns the startup error to its host.
+func (membr *RMember) StartAndWait() error {
+	cli := NewTubeNode(membr.Name, membr.Cfg)
+	if err := cli.InitAndStart(); err != nil {
+		return err
+	}
+	go membr.start(cli)
+	<-membr.Ready.Chan
+	return nil
+}
 
+func (membr *RMember) start(cli *TubeNode) {
 	tableSpace := membr.TableSpace
-
 	cliCfg := membr.Cfg
 	name := cliCfg.MyName
-
-	//vv("tubeCliName = '%v'", name) // e.g. member_suM7r8JkqBYkgUm1U4AS
-
-	cli := NewTubeNode(name, cliCfg)
-	err := cli.InitAndStart()
-	panicOn(err)
-
+	var err error
 	czar := NewCzar(tableSpace, name, cli, membr.ClockDriftBound)
 	membr.Czar = czar
 

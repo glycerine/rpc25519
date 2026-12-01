@@ -1447,6 +1447,14 @@ func (cfg *Config) checkPreSharedKey(name string) {
 	}
 }
 
+// CloneForNewServer keeps the connection settings and simnet, but gives a
+// separate listener its own QUIC transport and port-sharing lifetime.
+func (cfg *Config) CloneForNewServer() *Config {
+	c := cfg.Clone()
+	c.shared = &sharedTransport{}
+	return c
+}
+
 type sharedTransport struct {
 	mut           sync.Mutex
 	quicTransport *quic.Transport
