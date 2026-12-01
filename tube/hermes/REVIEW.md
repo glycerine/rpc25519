@@ -17,7 +17,7 @@ The core protocol is sound. I could not construct a safety violation in the INV/
 | H4 | Low | Usability | `Service.Do` turns permanent client errors into a hang until the deadline | `TestReviewH4_DoHidesPermanentErrors` |
 | H9 | Low | Robustness | One caller's short deadline closes the circuit shared with replication traffic | `TestReviewH9_CallerDeadlineMustNotCloseSharedCircuit` (synctest) |
 | H6 | Low | Hardening | A grant already seen expired serves again if the wall clock steps back | `TestReviewH6_ExpiredGrantStaysExpiredWhenClockStepsBack` |
-| T1 | Test | Flake | `TestTubeMembershipAndActivation` fails in 5 of 286 runs on the untouched tree | existing test |
+| T1 | Test | Flake | `TestTubeMembershipAndActivation` fails 7 of 14 times after another synctest test, 4 of 358 alone | existing test |
 
 All ten red tests are checked in and fail today for the stated reason. Nothing in the non-test source was changed.
 
@@ -28,7 +28,7 @@ go test -tags synctest -count=1 -run '^TestReview' .   # adds H8, H9
 cd .. && go test -count=1 -run '^TestReviewH7' .       # H7, in package tube
 ```
 
-Baseline on this tree: the untagged Hermes suite passes apart from the six new red tests. `proof/check.sh` was rerun: Lean 4 accepted all five modules with warnings as errors, and the axiom audit printed only `propext`, `Quot.sound` and `Classical.choice`. PROOF_TLC_RESULT
+Baseline on this tree: the untagged Hermes suite passes apart from the six new red tests. `proof/check.sh` was rerun: Lean 4 accepted all five modules with warnings as errors, and the axiom audit printed only `propext`, `Quot.sound` and `Classical.choice`. TLC reproduced the README's figures exactly for all five configurations (573,424 / 262,808 / 1,286 / 157,412 / 51 distinct states) and all four deliberately broken controls were caught. The full `-tags synctest` suite passes apart from the red tests and T1.
 
 ## Findings
 
@@ -42,7 +42,7 @@ If the original caller has gone (context expired, or its `Service.do` forward wa
 
 A new read invocation on the same key with the same ID then gets the orphan. If, in between, a newer write was accepted at this replica and completed at its coordinator, the read returns the previous value after the write's client has its response. That is not linearizable.
 
-The package comment says "Calls with the same key and ID must describe the same immutable request." Two reads of one key do. ID zero for reads is the natural default and several existing tests use it (`Request{Key: "k", ID: 9}` with no kind). `checkCircuitO3` in `tube_test.go` already works around this ("Poll with fresh logical reads"), so the hazard is known to the tests but not stated in the API. The `dbclient` path is not affected because `clientRequest` draws a random ID per request.
+The package comment says "Calls with the same key and ID must describe the same immutable request." Two reads of one key do, and leaving a read's ID at zero is the obvious thing for a caller to do. `checkCircuitO3` in `tube_test.go` already works around this ("Poll with fresh logical reads"), so the hazard is known to the tests but not stated in the API. The `dbclient` path is not affected because `clientRequest` draws a random ID per request.
 
 **Red test.** `TestReviewH1_ReadIDReuseReturnsStaleValue`. Three replicas. Read ID 0 times out at A behind `put(v1)`; A validates v1 and parks the reply; `put(v2)` is accepted at A and completes at B; a new `Service.Do` read with ID 0 at A returns immediately.
 
@@ -66,7 +66,7 @@ The simnet client in `simnet_fuzz_test.go` retries one external read invocation 
 
 **What happens.** The czar replaces each pinging member's `Det.Addr` with the ephemeral source address of the pinger's TCP connection, then treats any difference in `Addr` as a membership change. When a member reconnects to the czar with the same name, the same PeerID and the same listening URL, the czar bumps `WithinCzarVersion`. Hermes' `roster()` ignores `Addr`, so the Hermes roster is identical, but `Observe` only looks at the version: every replica seals (`data.View != observed.View`), waits until the sampled `CzarLeaseUntilTm` plus drift, fetches a snapshot, publishes by CAS and reinstalls. No reads or writes are served in that time.
 
-I measured the handoff in the synctest harness at about 5.9 s (2-member view leased 11.4 s after a member stop, of which 5.5 s is the czar noticing the member). `czar.go` has several `continue fullRestart` paths that close and reopen the pinger client, one of them annotated "this is causing too many restarts!". Each one is a cluster-wide Hermes stall.
+I measured the handoff in the synctest harness at about 6 s: after a member stop, the czar drops the member at 5.5 s and the two-member view is installed and leased at 11.4 s. `czar.go` has several `continue fullRestart` paths that close and reopen the pinger client, one of them annotated "this is causing too many restarts!". Each one is a cluster-wide Hermes stall.
 
 Safety is not affected. The handoff is correct; it is just unnecessary.
 
@@ -202,15 +202,23 @@ a grant already observed as expired served again after the clock stepped back: d
 
 The fence in `reconcile` (`membership.go:308`) has the mirror-image exposure to a forward step at the reconciler. I see no cheap fix for that one; it stays an assumption.
 
-### T1 · `TestTubeMembershipAndActivation` is flaky
+### T1 · `TestTubeMembershipAndActivation` is flaky, and order-dependent
 
-On the untouched tree the test failed in 5 of 286 runs, always at `tube_test.go:305`:
+On the untouched tree the test fails at `tube_test.go:305`, always with the same message:
 
 ```
 superseded forwarded CAS returned replica has no active leased data view
 ```
 
-I tagged each `ErrUnavailable` return in `circuit.go` using a build overlay (no source change). The failing one is `circuit.go:309`: the outbound circuit B→C was halted while the request was waiting. The test makes a single `transport.Call` right after a czar change and a Raft leader stop and expects a definitive answer. Production callers go through `Service.do`, which retries, so this is a test defect. I did not identify what halts the circuit at that moment; the comment at `circuit.go:209-210` says Tube closing an auto-client retires the circuits on it, which fits.
+| How it was run | Failures |
+| --- | --- |
+| Alone (`-run TestTubeMembershipAndActivation`) | 4 of 358 |
+| After `TestYogaDBServiceRestart` in the same process | 5 of 12 |
+| Whole `-tags synctest` package | 2 of 2 |
+
+I tagged each `ErrUnavailable` return in `circuit.go` using a build overlay (no source change). The failing one is `circuit.go:309`: the outbound circuit B→C was halted while the request was waiting. The test makes a single `transport.Call` right after a czar change and a Raft leader stop and expects a definitive answer. Production callers go through `Service.do`, which retries, so the visible failure is a test defect.
+
+Two things remain open. I did not identify what halts the circuit at that moment; the comment at `circuit.go:209-210` says Tube closing an auto-client retires the circuits on it, which fits. And I did not find why a preceding synctest test raises the rate from about 1% to about 40%. That points at process-global state surviving between tests (in rpc25519, simnet or Tube rather than in Hermes, whose only global is `attachedMembers`), and it is worth an hour of someone's time because the same leak could be hiding in the simnet fault campaigns.
 
 **Fix.** Retry that call until it returns `ErrOutcomeUnknown` or a deadline passes, as `checkCircuitReconnect` already does for its read. Also give the transport its own error for "link down": today `ErrUnavailable` ("replica has no active leased data view") is returned for a closed circuit, which is what made this failure misleading.
 
@@ -253,7 +261,7 @@ I compared against `orig_pub/Hermes/tla/Hermes.tla` and `HermesRMWs.tla`. The de
 - **Early ACKs.** `installVotes` merges votes that arrived before the INV, and drops retained tags that can no longer win. A vote is the same evidence whichever order it arrives in.
 - **VAL.** Only sent by a holder with a full certificate; only applied to the exact installed tag.
 - **Donor snapshot.** A sealed donor's state contains every committed update plus at most one tentative successor per key. An ACK still in flight when the donor sealed is for a tag the donor held; if the donor later moved to a higher sibling, the lower one can never be certified.
-- **`Uninstalled` attestation.** A source-roster incarnation that has observed a later view and never installed the source can never install it (`install` requires equality with the monotone `observed`), so it never ACKed in the source and nothing committed there. `diskWitness` extends this to dead predecessors through the exclusive database lock and the atomically saved `Owner`/`Joined` header. `yogadb.Update` syncs at begin and at commit, so an acceptance is durable before its ACK leaves.
+- **`Uninstalled` attestation.** A source-roster incarnation that has observed a later view and never installed the source can never install it (`install` requires equality with the monotone `observed`), so it never ACKed in the source and nothing committed there. `diskWitness` extends this to dead predecessors through the exclusive database lock and the atomically saved `Owner`/`Joined` header. `yogadb.Update` syncs at begin and at commit with the configuration Hermes passes (`OmitMemWalFsync` left false), so an acceptance is on disk before its ACK leaves. I read the call path but did not audit YogaDB's recovery.
 - **Conflict is definitive.** `errConflict` is returned only by a Valid, leased replica at exactly base+1 holding a different ID. That fact is stable across view changes because the checkpoint contains the committed prefix.
 - **Lease arithmetic.** Member grants are capped by the czar at its own lease minus drift (`czar.go:274-282`); `Renew` drops a grant that outlives its issuer; the fence uses the first-observed `CzarLeaseUntilTm` of the target view, which is no earlier than any source-view grant.
 - **Storage failure.** A failed `persist` leaves the candidate in memory but sets `storeErr`, and every path that could expose it checks `storeErr` or `open()` first.
