@@ -1,0 +1,272 @@
+# Hermes code review · 1 December 2026
+
+Reviewed: every non-generated Go file in `tube/hermes/` (`replica.go`, `storage.go`, `membership.go`, `service.go`, `circuit.go`, `client.go`, `wire.go`), the tests, `README.md`, the specs in `proof/`, the original artifact in `orig_pub/Hermes/`, and the parts of `tube/czar.go`, `tube/hlc.go`, `tube/dbclient/` and YogaDB that Hermes depends on. Branch `review` at `046ddd39`.
+
+## Summary
+
+The core protocol is sound. I could not construct a safety violation in the INV/ACK/VAL state machine, the O3 direct-ACK path, revision pinning, or the fenced handoff, and the existing randomized schedules with the Porcupine checker pass. The defects are at the edges: the client-facing reply cache, the clock inputs, the service retry loop, and the boundary with Tube membership.
+
+| ID | Severity | Kind | One line | Red test |
+| --- | --- | --- | --- | --- |
+| H1 | High | Safety | A parked read reply is handed to a later read that reuses the ID: stale read | `TestReviewH1_ReadIDReuseReturnsStaleValue` |
+| H7 | High | Availability | A member's TCP reconnect to the czar bumps the view with unchanged members; Hermes stops for about 6 s | `TestReviewH7_ReconnectOfSameIncarnationMustNotBumpMembershipVersion` (in `tube/`) |
+| H2 | Medium | Liveness | One write with a huge caller HLC freezes all writes, cluster-wide, permanently | `TestReviewH2_CallerHLCFreezesAllWrites` |
+| H8 | Medium | Availability | After `Service.Run` returns the replica stays in the roster and blocks all writes for about 19 s | `TestReviewH8_ExitedServiceLeavesRosterPromptly` (synctest) |
+| H3 | Medium | Latency | A lost race costs a full retry period before the rebased attempt starts | `TestReviewH3_ConflictRebaseWaitsForRetryTick` |
+| H5 | Low | Resource | Reads of absent keys and rejected packets create permanent cells; `Tick` sorts them all under the lock | `TestReviewH5_AbsentKeysLeakCells` |
+| H4 | Low | Usability | `Service.Do` turns permanent client errors into a hang until the deadline | `TestReviewH4_DoHidesPermanentErrors` |
+| H9 | Low | Robustness | One caller's short deadline closes the circuit shared with replication traffic | `TestReviewH9_CallerDeadlineMustNotCloseSharedCircuit` (synctest) |
+| H6 | Low | Hardening | A grant already seen expired serves again if the wall clock steps back | `TestReviewH6_ExpiredGrantStaysExpiredWhenClockStepsBack` |
+| T1 | Test | Flake | `TestTubeMembershipAndActivation` fails in 5 of 286 runs on the untouched tree | existing test |
+
+All ten red tests are checked in and fail today for the stated reason. Nothing in the non-test source was changed.
+
+```sh
+cd tube/hermes
+go test -count=1 -run '^TestReview' .                  # H1–H6
+go test -tags synctest -count=1 -run '^TestReview' .   # adds H8, H9
+cd .. && go test -count=1 -run '^TestReviewH7' .       # H7, in package tube
+```
+
+Baseline on this tree: the untagged Hermes suite passes apart from the six new red tests. `proof/check.sh` was rerun: Lean 4 accepted all five modules with warnings as errors, and the axiom audit printed only `propext`, `Quot.sound` and `Classical.choice`. PROOF_TLC_RESULT
+
+## Findings
+
+### H1 · A parked read reply is served to a later invocation (stale read)
+
+**Where.** `replica.go:188-200` (`drain` parks `c.answers[id]`), `replica.go:365-368` (`try` returns it), `replica.go:484` and `:578` (the only places it is cleared: the next validation).
+
+**What happens.** A read that arrives while the cell is Invalid is queued in `c.pending` under the caller's ID. When the cell becomes Valid, `drain` moves it to `c.answers[id]` so that a waiter can still collect it if the cell is invalidated again before the waiter runs. That is deliberate and needed for reader progress under sustained writes. The reply stays there until the *next validation*, and `try` hands it to any call that presents the same ID, including while the cell is Invalid.
+
+If the original caller has gone (context expired, or its `Service.do` forward was answered by a different member), the reply is an orphan. Orphans are routine: `Service.do` forwards a pending read to every other member on each tick, and only one answer is used.
+
+A new read invocation on the same key with the same ID then gets the orphan. If, in between, a newer write was accepted at this replica and completed at its coordinator, the read returns the previous value after the write's client has its response. That is not linearizable.
+
+The package comment says "Calls with the same key and ID must describe the same immutable request." Two reads of one key do. ID zero for reads is the natural default and several existing tests use it (`Request{Key: "k", ID: 9}` with no kind). `checkCircuitO3` in `tube_test.go` already works around this ("Poll with fresh logical reads"), so the hazard is known to the tests but not stated in the API. The `dbclient` path is not affected because `clientRequest` draws a random ID per request.
+
+**Red test.** `TestReviewH1_ReadIDReuseReturnsStaleValue`. Three replicas. Read ID 0 times out at A behind `put(v1)`; A validates v1 and parks the reply; `put(v2)` is accepted at A and completes at B; a new `Service.Do` read with ID 0 at A returns immediately.
+
+```
+stale read: a new invocation after put(v2) completed returned "v1" from an orphaned reply
+```
+
+**Fix.** Make a read's waiter handle name one invocation.
+
+1. In `Service.do`, when `q.Kind == Read`, overwrite `q.ID` with a fresh 64-bit nonce before the first `localTry`. Use the same nonce for every local retry and every forward made by that call. Take the nonce from the source `client.go` already uses (`crypto/rand`); a collision between two live readers of one key would merge their waiters, which is harmless, but a collision with a parked orphan is this bug again, so do not use a small counter.
+2. Document on `Replica.Try` that a read ID identifies one invocation and must not be reused. `Replica.Try` is the handle-based layer the tests drive directly; it cannot tell a retry from a new invocation.
+3. Optional belt and braces: keep read replies and update receipts in separate maps so a read can never collect an update's `Result` under a colliding ID (today `answers` holds both).
+
+The simnet client in `simnet_fuzz_test.go` retries one external read invocation through several `do` calls with one ID. After the fix each `do` call has its own nonce, which only means a timed-out attempt cannot collect its predecessor's parked reply.
+
+**Proof gap.** `cell.answers` is not in any spec. `network_linearizable` in `proof/History.lean` lets a reply be buffered before it reaches *its own* client; nothing models a second invocation presenting the same handle. After the fix the Go code matches that model.
+
+### H7 · A reconnect by an unchanged member forces a full fenced handoff
+
+**Where.** `tube/czar.go:674` (`args.Det.Addr = hdr.Nc.RemoteAddr().String()`), `tube/czar.go:1844` (`detailsChanged` compares `Addr`), `tube/czar.go:708` (`WithinCzarVersion++`). Consequence in `hermes/replica.go:258-266` (`Observe`) and `:280-283` (`open`), `hermes/membership.go:308` (fence). ZeusDB has the same adapter and the same exposure.
+
+**What happens.** The czar replaces each pinging member's `Det.Addr` with the ephemeral source address of the pinger's TCP connection, then treats any difference in `Addr` as a membership change. When a member reconnects to the czar with the same name, the same PeerID and the same listening URL, the czar bumps `WithinCzarVersion`. Hermes' `roster()` ignores `Addr`, so the Hermes roster is identical, but `Observe` only looks at the version: every replica seals (`data.View != observed.View`), waits until the sampled `CzarLeaseUntilTm` plus drift, fetches a snapshot, publishes by CAS and reinstalls. No reads or writes are served in that time.
+
+I measured the handoff in the synctest harness at about 5.9 s (2-member view leased 11.4 s after a member stop, of which 5.5 s is the czar noticing the member). `czar.go` has several `continue fullRestart` paths that close and reopen the pinger client, one of them annotated "this is causing too many restarts!". Each one is a cluster-wide Hermes stall.
+
+Safety is not affected. The handoff is correct; it is just unnecessary.
+
+**Red test.** `tube/czar_hermes_review_red_test.go`, `TestReviewH7_ReconnectOfSameIncarnationMustNotBumpMembershipVersion`. It drives `Czar.handlePing` directly: join, heartbeat on the same connection, then a ping from a new source port.
+
+```
+a reconnect by an unchanged member moved the membership version {CzarLeaseEpoch: 1  WithinCzarVersion: 1} -> {CzarLeaseEpoch: 1  WithinCzarVersion: 2}
+```
+
+**Fix.** In `handlePing`, separate identity from routing metadata. Bump the version when `Name`, `PeerID`, `URL`, `PeerServiceName`, `PeerServiceNameVersion` or `NonVoting` changes. When only `Addr` differs, assign `det.Det.Addr = args.Det.Addr` in place and do not bump. `det` already points into `s.members`, so ping replies and the next czar-key write carry the new address. I checked the consumers: the only `Det.Addr` anyone dials is the czar's own (`czar.go:1619`); a member's `Addr` is used for display. `hashPeerIDs` already excludes `Addr`, so the stated rule "only upcall if members PeerIDs actually changed" becomes true.
+
+The red test also asserts the czar still records the new source address, so a fix that simply ignores the change will not pass.
+
+I do not recommend a Hermes-side shortcut (skipping the fence when the member set is unchanged). The fence is what makes it safe to promote a donor's tentative successor at activation while a lagging member can still read the parent under its old grant. Removing it needs a different handoff rule and new proofs.
+
+### H2 · A caller-supplied HLC can saturate the cluster clock
+
+**Where.** `replica.go:462-469` (the origin folds `Write.Hlc`, and for non-CAS kinds `Expect.Hlc`, into `r.clock`), `replica.go:459` (`if r.clock == math.MaxInt64 { return nil }`), `replica.go:68` (only the single value `MaxInt64` is rejected), `replica.go:305` and `:535` and `storage.go:237` (the clock is taken from checkpoints, INVs and disk).
+
+**What happens.** Advancing past the caller's timestamp is intended. There is no upper bound. A write stamped `MaxInt64-1` makes `ReceiveMessageWithHLC` return `MaxInt64`, which becomes `r.clock` at the origin and, through `KeyState.Clock` in the INV, at every member. From then on `drive` returns nil for every update that needs a version, on every key, at every replica. Callers are not told; they wait until their deadline. `Clock` is in the checkpoint and on disk, so view changes and restarts do not help.
+
+Smaller values do proportionate damage: a timestamp a century ahead pins the physical part of every later HLC there and versions advance only by the logical counter.
+
+**Red test.** `TestReviewH2_CallerHLCFreezesAllWrites`. One poisoned put at A through a normal three-member round, then an ordinary put on another key at B.
+
+```
+replica b can no longer propose any write: clock=9223372036854775807 (MaxInt64=true)
+```
+
+**Fix.**
+
+1. Bound the lead a caller may claim. In `try`, after `prepare`, reject a `Write.Hlc` (and a non-CAS `Expect.Hlc`) whose physical part exceeds `tube.PhysicalTime48()` plus a configured lead. Compare against the same physical clock the HLC code uses, not `r.now`: the unit fixtures run `r.now` at Unix time 100 while `TestRecordVersionAndOwnership` and `TestTubeMembershipAndActivation` deliberately send a timestamp one hour ahead of real time and expect it to be absorbed. A default lead of 24 h keeps both passing.
+2. Make exhaustion loud. The two silent `return nil` exits in `drive` (`:452`, `:459`) should fail the chosen request with a distinct error rather than leave it pending forever.
+
+With any finite lead the clock cannot run away: beyond physical time it advances one 65 µs unit per 65,536 writes.
+
+The red test accepts either outcome for the poisoned write (rejected or absorbed) and only requires that later writes still work.
+
+### H8 · A replica whose `Service.Run` has returned keeps its seat in the roster
+
+**Where.** `service.go:91-100` (the deferred cleanup stops the replica and the transport, not the member), `service.go:130-140` (exits on store failure, on a malformed upcall, on context cancel), `tube/czar.go:914-921` (`publishOperatingLease` blocks unless halted).
+
+**What happens.** Once `Run` returns, the replica is permanently stopped and `Attach` refuses the same `RMember` again. The `RMember` goroutine carries on renewing membership, so the dead replica stays in the roster. Hermes needs every roster member's ACK, so no write can commit. Recovery today is accidental: nobody drains the 10-slot `OperatingLeaseRenewCh` any more, the member goroutine blocks on its eleventh renewal, stops pinging, and the czar expires it one member lease later.
+
+`cmd/hermes` exits the process when `Run` returns, so the shipped binary is not affected. An embedding application, or any path where `Run` returns an error while the process lives on, is. Two of the exits are easy to hit: `roster(update)` returning an error for one malformed upcall (`service.go:137-140`) and a storage fault.
+
+**Red test.** `TestReviewH8_ExitedServiceLeavesRosterPromptly` (synctest). Three members; cancel only C's `Run` context; time how long A's observed roster still names C.
+
+```
+a replica whose Service.Run had returned stayed in the roster for 18.8s (bound 10s); no write could commit in that time
+```
+
+Control: stopping the member instead removes it in 5.5 s (three runs: 5.5, 5.6, 5.5), so the 10 s bound has margin on the fixed side and none on the broken side.
+
+**Fix.** In `Run`'s deferred cleanup, first call `s.member.Czar.Halt.RequestStop()`. The member is useless to anyone else after this point, so ending it is the honest signal to the czar. Separately, do not treat one malformed upcall as fatal: log it and skip the `Observe`. That fails closed, because grants carry the issuer's version and `open()` already refuses to serve when the grant's version differs from the installed view.
+
+### H3 · A lost race costs one full retry period
+
+**Where.** `service.go:241-250` (`finish`), `service.go:251-287`.
+
+**What happens.** When `localTry` returns `errConflict`, `finish` clears `base` and reports "not done". Control falls into the `select`. The wake channel was sampled at the top of this iteration, after the validation that produced the conflict, so nothing will close it. The call sleeps until `tick.C`, then rebases. The replica was Valid at the next revision the whole time. Under contention on one key, each loss adds `period` (150 ms in the tests) of latency.
+
+**Red test.** `TestReviewH3_ConflictRebaseWaitsForRetryTick`. Single member, retry period one hour, a competing update with a smaller ID already queued so ours loses revision 1.
+
+```
+Do stalled after losing one race on an idle single-member replica: context deadline exceeded
+```
+
+**Fix.** On an unpinned conflict, `continue` the loop instead of falling into the `select`. The next iteration calls `revision()`: if the cell is Valid it pins the new base and tries at once; if it is Invalid, `base` stays nil and the call waits as before. It cannot spin, because a second conflict requires another operation to have committed in between. Apply the same rule to a conflict returned by a forwarded `Call` in the tick branch.
+
+### H5 · Cells are created for keys that hold nothing
+
+**Where.** `replica.go:360` (`try` calls `r.cell(q.Key)` before deciding anything), `replica.go:519` (`Deliver` creates a cell before `receive` validates the packet), `replica.go:494-510` (`Tick` collects and sorts every key on every tick under `r.mu`).
+
+**What happens.** A read of an absent key leaves a permanent empty cell. So does any packet naming a new key, including one that `receive` then rejects. Cells are only dropped at a view change. `Tick` is O(n log n) in the number of cells and runs under the mutex that every read takes, so probing absent keys grows memory and slows every other request. `scan` walks them too.
+
+**Red test.** `TestReviewH5_AbsentKeysLeakCells`: 1,000 reads of distinct absent keys plus one rejected VAL.
+
+```
+replica retains 1001 cells for keys that hold no data and have no work pending
+```
+
+**Fix.**
+
+1. In `try`, look up without creating. A missing cell is exactly a Valid cell at revision 0 with no value; `revision()` already treats it that way. A read of a missing cell returns absent immediately. Create the cell only when queuing an update.
+2. In `Deliver`, look up without creating; create only when `receive` installs an INV or records an early ACK. A VAL for a missing cell is a no-op.
+3. In `Tick`, delete any cell with `valid && state.Revision == 0` and empty `pending`, `answers` and `early`. Such a cell has tag zero (a tag only advances together with a revision of at least 1), so deleting it loses nothing.
+4. Better still, keep a set of cells that need work (Invalid, or non-empty `pending`) and have `Tick` sort and visit only those. See S5.
+
+### H4 · `Service.Do` hides permanent errors
+
+**Where.** `service.go:249` (`return got, done && err == nil, nil`), `circuit.go:128` and `:148-156` (a remote failure is reported as `pendingOp`).
+
+**What happens.** `finish` drops every error except conflict and unknown. `ErrUnavailable` should be retried. A request ID bound to a different pending command, a store error, or an invalid forwarded request should not: `Do` retries them until the context ends and reports a timeout. With `context.Background()` it never returns.
+
+**Red test.** `TestReviewH4_DoHidesPermanentErrors`.
+
+```
+Do reported a timeout; the replica's answer to the same request is: request ID 5 reused
+```
+
+**Fix.** Classify. From the local replica, only `ErrUnavailable` is retryable; return anything else. From a forwarded call, transport errors are retryable. Add a reject opcode carrying the message so a remote permanent rejection reaches the caller instead of being flattened to `pendingOp`.
+
+### H9 · A caller's deadline closes the shared circuit
+
+**Where.** `circuit.go:281` (`context.WithTimeout(ctx, circuitTimeout)` derives from the caller's context), `circuit.go:299-306` (on `DeadlineExceeded`, forget the link and close the circuit).
+
+**What happens.** The teardown is meant for a peer that stayed silent for `circuitTimeout`. The test `errors.Is(ctx.Err(), context.DeadlineExceeded)` is also true when the *caller's* deadline was shorter. The link is shared per destination with INV, ACK and VAL and with every other forwarded request, which then fail with `ErrUnavailable` and redial. Clients with tight deadlines can keep a healthy link flapping.
+
+**Red test.** `TestReviewH9_CallerDeadlineMustNotCloseSharedCircuit` (synctest). Warm the link A→B, then issue one read with a 500 ns deadline.
+
+```
+one caller's expired deadline (context deadline exceeded) closed the circuit shared with replication traffic
+```
+
+**Fix.** Run a local `time.NewTimer(circuitTimeout)` beside the caller's context. Tear the link down only when that timer fires. When the caller's context ends first, return its error and leave the link alone.
+
+### H6 · An expired grant comes back to life if the wall clock steps backwards
+
+**Where.** `replica.go:280-283`.
+
+**What happens.** `open()` re-evaluates `now < Until - drift` on every call. After the replica has observed expiry, the group may fence it out and activate a view without it. A backward wall-clock step larger than the margin makes the same grant valid again, and the replica serves reads from a superseded view. The grant deadline arrives over the wire with no monotonic reading, so Go compares wall clocks.
+
+Bounded skew is a stated assumption, so this is hardening.
+
+**Red test.** `TestReviewH6_ExpiredGrantStaysExpiredWhenClockStepsBack`.
+
+```
+a grant already observed as expired served again after the clock stepped back: done=true err=<nil>
+```
+
+**Fix.** Latch it: remember the latest `Until` that was observed expired for the current view, require `granted.Until` to be later than that in `open()`, and have `Renew` ignore same-view grants at or before it. A newer grant reopens the replica (the test checks this). To also cover a step that happens before expiry is observed, anchor the deadline to the monotonic clock in `Renew`: `deadline = received.Add(g.Until.Sub(received) - drift)` where `received = r.now()`. With `time.Now` that value carries a monotonic reading and later comparisons ignore wall steps.
+
+The fence in `reconcile` (`membership.go:308`) has the mirror-image exposure to a forward step at the reconciler. I see no cheap fix for that one; it stays an assumption.
+
+### T1 · `TestTubeMembershipAndActivation` is flaky
+
+On the untouched tree the test failed in 5 of 286 runs, always at `tube_test.go:305`:
+
+```
+superseded forwarded CAS returned replica has no active leased data view
+```
+
+I tagged each `ErrUnavailable` return in `circuit.go` using a build overlay (no source change). The failing one is `circuit.go:309`: the outbound circuit B→C was halted while the request was waiting. The test makes a single `transport.Call` right after a czar change and a Raft leader stop and expects a definitive answer. Production callers go through `Service.do`, which retries, so this is a test defect. I did not identify what halts the circuit at that moment; the comment at `circuit.go:209-210` says Tube closing an auto-client retires the circuits on it, which fits.
+
+**Fix.** Retry that call until it returns `ErrOutcomeUnknown` or a deadline passes, as `checkCircuitReconnect` already does for its read. Also give the transport its own error for "link down": today `ErrUnavailable` ("replica has no active leased data view") is returned for a closed circuit, which is what made this failure misleading.
+
+## Simplifications
+
+Each of these preserves behavior. They are ordered by how much they remove.
+
+**S1. Delete the legacy formats, if no legacy data exists.** About 150 lines of source plus generated code exist only to read formats from earlier in development: `LogEntry`, `LegacySnapshotReply`, `replayLegacy`, `swappedOnReplay`, `compactLogs`, `historyKey`, the legacy branch of `restore` (`storage.go:189-204`, `:241-266`), the format probe in `openStore` (`:152-159`), two of the three branches in `decodeCheckpoint` (`membership.go:117-128`, `:135-170`), `legacySnapshotReplyOp` and its branch in `Snapshot` (`circuit.go:355-366`), and the missing-route fallback (`membership.go:321-323`). `swappedOnReplay` in particular encodes rules about three generations of CAS semantics. This is your call: it is only safe if no database, Tube manifest or running peer still uses an old format. If so, also drop `TestReplayPreservesPriorCASDecision`, `TestReadOriginalCheckpoint`, `TestCompactLegacyDiskAndCheckpoint`, and rewrite the helper in `TestYogaDBReplaceHistory` that builds states with `replayLegacy`.
+
+**S2. Remove the disk read from the local read path.** `try` reads the value row on every local read (`replica.go:372-382`) although `c.state.Value` already holds the bytes: `restore` loads them, `install` and INV carry them, and every acceptance writes disk and memory together under `r.mu`. Deleting `replicaStore.read` and the second `open()` check removes an I/O and a YogaDB lock acquisition from what the README calls a one-step local read. If the read is wanted as a corruption check, a periodic scrub outside the request path does that job.
+
+**S3. One function for "become Valid".** The four statements `clear(c.answers); c.valid = true; r.notify(); c.drain()` appear in `drive` (`:484-487`) and in the `Validate` case (`:578-581`). A `func (r *Replica) validate(c *cell)` keeps them from drifting apart, which matters because their order is load-bearing (clear before drain).
+
+**S4. One function for "count a vote".** The equal-tag INV path (`:550-555`) and the ACK path (`:570-575`) both do `c.acks[from] = true` and call `drive` when the set is full.
+
+**S5. Split `drive` and give `Tick` a work set.** `drive` proposes, certifies, and replays depending on state. Three small functions (`propose`, `certify`, `replay`) read more easily and make the two silent exits in H2 visible. A set of cells needing work replaces the full sort in `Tick` and removes the cost side of H5.
+
+**S6. A reply struct instead of status-as-opcode.** `resultOp`, `pendingOp`, `conflictOp`, `unknownOp` (plus the reject status H4 needs) encode one enum in the fragment opcode. A small Greenpack `TryReply{Status, Result, Revision}` is easier to extend. Returning the peer's revision with a pending reply also removes the separate `revisionOp` round trip that `Service.do` makes before each forward.
+
+**S7. Flatten `Service.do`.** The `finish` closure mutates `base` as a side effect and returns a three-valued result that the caller reinterprets. An explicit `switch` on the error in the two call sites is shorter and is where H3 and H4 get fixed.
+
+**S8. Unexport or pin `Replica.Try`.** It submits updates with no base revision. An unpinned retry after the receipt has been superseded applies the update twice; the comment on `Service.Do` says so. Only tests need the unpinned form.
+
+## Deviations from the original Hermes
+
+I compared against `orig_pub/Hermes/tla/Hermes.tla` and `HermesRMWs.tla`. The deviations are deliberate and I agree with each.
+
+| Original | Here | Assessment |
+| --- | --- | --- |
+| One global `epochID` and `aliveNodes` that every node sees at once | Per-replica view, operating grant bound to the view, time fence, activation record selected by Tube CAS | Required. The original model has no state in which two nodes disagree about membership, which is exactly where stale reads come from in practice. |
+| Follower replays only when `~isAlive(nodeLastWriter)` | Any Invalid holder replays on timeout | Required for liveness. A lost VAL with a live coordinator strands the follower in the original. `TestEarlyValidationReplay` covers it. |
+| Writes step the version by 2, RMWs by 1, a conflicting RMW aborts | Every update is an RMW at height + 1 | Gives up the blind-write fast path for one uniform rule. It is what makes revision pinning and the single-successor argument simple. |
+| Coordinator alone collects ACKs and sends VAL | O3: every INV recipient multicasts its ACK; any holder can certify | Sound. `Replica.lean`'s `certificate` does not depend on who counts. Cost is quadratic ACK traffic. |
+| No client model | Operation IDs, one receipt per key, revision-pinned retries, `ErrOutcomeUnknown` | New obligations, covered by `History.lean` except for the reply cache (H1). |
+| RMW replay resets collected ACKs | ACKs are kept across replay within a view, discarded at activation | Sound because an ACK names an exact tag and view. |
+
+## What I checked and found correct
+
+- **Single successor per revision.** A replica ACKs tag T only while its own tag equals T. An origin installs its candidate before sending and only moves up. So a full certificate for T excludes every sibling, and every member holds T at certification. Tags and revisions advance in lockstep within a view because a proposal at round r+1 requires a Valid state at round r, which requires every member to have installed some round-r tag.
+- **Early ACKs.** `installVotes` merges votes that arrived before the INV, and drops retained tags that can no longer win. A vote is the same evidence whichever order it arrives in.
+- **VAL.** Only sent by a holder with a full certificate; only applied to the exact installed tag.
+- **Donor snapshot.** A sealed donor's state contains every committed update plus at most one tentative successor per key. An ACK still in flight when the donor sealed is for a tag the donor held; if the donor later moved to a higher sibling, the lower one can never be certified.
+- **`Uninstalled` attestation.** A source-roster incarnation that has observed a later view and never installed the source can never install it (`install` requires equality with the monotone `observed`), so it never ACKed in the source and nothing committed there. `diskWitness` extends this to dead predecessors through the exclusive database lock and the atomically saved `Owner`/`Joined` header. `yogadb.Update` syncs at begin and at commit, so an acceptance is durable before its ACK leaves.
+- **Conflict is definitive.** `errConflict` is returned only by a Valid, leased replica at exactly base+1 holding a different ID. That fact is stable across view changes because the checkpoint contains the committed prefix.
+- **Lease arithmetic.** Member grants are capped by the czar at its own lease minus drift (`czar.go:274-282`); `Renew` drops a grant that outlives its issuer; the fence uses the first-observed `CzarLeaseUntilTm` of the target view, which is no earlier than any source-view grant.
+- **Storage failure.** A failed `persist` leaves the candidate in memory but sets `storeErr`, and every path that could expose it checks `storeErr` or `open()` first.
+- **Scan.** All matching cells Valid at one instant under the lock at a leased replica is a consistent snapshot: no other replica can have completed a later write on any of those keys without this replica's ACK.
+
+One idea I considered and am not recommending now: a replica that learns a candidate by replay could count the origin's vote from the tag alone, since the origin installs before it sends (`issued p → ack (owner p) p` is an invariant of the Lean core model). It would let survivors finish a round whose origin died mid-broadcast. The gain is small, because the dead origin still blocks the next write until the view changes, and it widens the evidence rule that `O3.lean` states.
+
+## Assumptions and limits worth writing down
+
+- **Clocks.** Lease safety assumes skew within `ClockDriftBound` and no wall-clock steps (H6). `Attach` accepts a drift bound of zero.
+- **Tube reads.** `tubeStore.Load` must be linearizable. A stale "key not found" would make a replica with an installed database call `failStore` (`membership.go:286-294`), which is permanent.
+- **Handoff cost.** Every real membership change stops reads and writes for the remaining czar lease plus drift, about 6 s with the current constants.
+- **Size.** The checkpoint is the whole keyspace in one Tube value and one snapshot fragment. Deleted keys keep their metadata forever (needed so that a revision-pinned retry cannot be reapplied to a recreated key). All values are held in memory.
+- **Throughput.** Each acceptance is one synced YogaDB transaction under the replica-wide mutex, so reads on every key wait for it.
+- **Operation IDs.** A receipt is matched by ID alone. Two clients using the same ID for different updates on one key means the second is told it succeeded with the first one's result. `KeyState` could carry a digest of the request to detect this.
+- **Observability.** `reconcile` errors are discarded (`service.go:124`). "waiting for a sealed donor" and "Tube roster differs from activated roster" are states an operator needs to see.
