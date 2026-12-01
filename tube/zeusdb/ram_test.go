@@ -60,6 +60,21 @@ func TestRAMImageMatchesDiskSnapshot(t *testing.T) {
 	b := newMachine("b", cp, disk, live) // persistent follower under test
 	compare := func(stage string) {
 		t.Helper()
+		// The disk may still hold the journal rows of validated slots; they
+		// are deleted with the next write. Recovery must not replay them:
+		// with the exact image as baseline and the lagging disk as a second
+		// witness, the cut is the baseline.
+		lagging, err := disk.snapshot(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exact := b.image(true)
+		if cut, err := recoverCut(nil, []Snapshot{exact, lagging}); err != nil || !maps.EqualFunc(cut, exact.Keys, sameRecord) {
+			t.Fatalf("%s: retired journal rows changed the recovered cut: %v", stage, err)
+		}
+		if err := disk.flushRetired(); err != nil {
+			t.Fatal(err)
+		}
 		for _, full := range []bool{true, false} {
 			want, err := disk.snapshot(full)
 			if err != nil {

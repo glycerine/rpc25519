@@ -14,7 +14,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -386,5 +388,215 @@ func TestReviewZ7_OnlyTheBaselineWitnessShipsRecords(t *testing.T) {
 	// A report must never be mistaken for a baseline.
 	if _, err := recoverCut(nil, []Snapshot{{Available: true, Seen: map[string]uint64{}}}); err == nil {
 		t.Fatal("recoverCut accepted a baseline witness that carries no records")
+	}
+}
+
+// stored opens an in-memory store installed as member id of roster, and a
+// machine on top of it.
+func stored(t *testing.T, id string, cp Checkpoint) (*replicaStore, *machine) {
+	t.Helper()
+	d, err := openStore(id, "zeusdb-review-"+id, "cluster", "table", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.close)
+	if err := d.install(id, cp); err != nil {
+		t.Fatal(err)
+	}
+	return d, newMachine(id, cp, d, func() bool { return true })
+}
+
+// Z7, second half. Installing a view deleted every row and wrote every record
+// again, on every member, at every view change, however little had changed.
+// The store already holds the previous view's image; only the difference
+// needs writing.
+func TestReviewZ7_InstallWritesOnlyTheDifference(t *testing.T) {
+	record := func(k, v string, hlc tube.HLC) *Value { return &Value{Key: k, Val: []byte(v), Vtyp: 7, Hlc: hlc} }
+	first := Checkpoint{Roster: testRoster("a", "b"), Clock: 10, Keys: map[string]*Value{}}
+	for i := range 1000 {
+		k := fmt.Sprintf("key-%04d", i)
+		first.Keys[k] = record(k, "same", 5)
+	}
+	d, m := stored(t, "a", first)
+	// Something left over from the old view's pipeline.
+	if !m.install(Slot{Origin: "a", Seq: 1, Clock: 11, Patch: []Change{{"key-0001", record("key-0001", "pending", 11)}}}) {
+		t.Fatal(m.err)
+	}
+
+	next := Checkpoint{Roster: testRoster("a", "b"), Clock: 12, Keys: maps.Clone(first.Keys)}
+	next.Roster.View.WithinCzarVersion++
+	next.Keys["key-0001"] = record("key-0001", "pending", 11) // already on disk from the slot
+	next.Keys["key-0002"] = record("key-0002", "changed", 12) // new bytes
+	next.Keys["key-0003"] = record("key-0003", "same", 12)    // same bytes, new version
+	delete(next.Keys, "key-0004")                             // gone
+	next.Keys["added"] = record("added", "new", 12)           // new key
+	if err := d.install("a", next); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := d.snapshot(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := func(a, b *Value) bool { return a.Key == b.Key && a.Hlc == b.Hlc && matchesPayload(a, b) }
+	if !maps.EqualFunc(snap.Keys, next.Keys, same) || len(snap.Pending) != 0 || len(snap.Seen) != 0 || snap.Clock != 12 {
+		t.Fatalf("installed image is not the checkpoint: %d records, %d pending, seen=%v, clock=%d", len(snap.Keys), len(snap.Pending), snap.Seen, snap.Clock)
+	}
+	if got := d.lastInstall; got.written != 3 || got.removed != 1 || got.kept != 997 {
+		t.Fatalf("install of a view that changed 3 records and dropped 1 out of 1000: wrote %d, removed %d, kept %d", got.written, got.removed, got.kept)
+	}
+}
+
+// P1. Validating a slot only deletes its journal row, and it did so in a
+// synchronous transaction of its own: two flushes per transaction at every
+// replica. Recovery never needs that deletion to be prompt, because it only
+// replays journal slots above the baseline's prefix and a validated slot is
+// below it at every member.
+func TestReviewP1_ValidationIsNotItsOwnSyncedTransaction(t *testing.T) {
+	cp := Checkpoint{Roster: testRoster("a", "b")}
+	d, b := stored(t, "b", cp)
+	a := newMachine("a", cp, nil, func() bool { return true })
+	submit(t, a, Transaction{txPut("x", "1")})
+	b.receive(a.packet("b"))
+	accepted := d.syncs
+	a.receive(b.packet("a")) // a publishes
+	b.receive(a.packet("b")) // b validates
+	if !b.readable([]string{"x"}) {
+		t.Fatal("setup: b should have validated the slot")
+	}
+	if extra := d.syncs - accepted; extra != 0 {
+		t.Fatalf("validating one slot cost %d synchronous transaction(s) of its own", extra)
+	}
+	// The journal row still goes away, with the next write or on request.
+	if err := d.flushRetired(); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := d.snapshot(false); err != nil || len(snap.Pending) != 0 || snap.Seen["a"] != 1 {
+		t.Fatalf("after the flush: %+v, %v", snap, err)
+	}
+}
+
+// P2. Every slot was installed in its own synchronous transaction, at the
+// owner and at each follower, so a window of eight pipelined transactions
+// paid for eight flushes per replica.
+func TestReviewP2_SlotsShareOneSyncedTransaction(t *testing.T) {
+	cp := Checkpoint{Roster: testRoster("a", "b")}
+	da, a := stored(t, "a", cp)
+	db, b := stored(t, "b", cp)
+
+	// Three calls are waiting when the owner's event loop gets to them.
+	before := da.syncs
+	var calls []*call
+	for i := range 3 {
+		program, keys, readOnly, err := Transaction{txPut(fmt.Sprintf("k%d", i), "v")}.prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &call{tx: program, keys: keys, readOnly: readOnly, result: make(chan callResult, 1)}
+		a.queue = append(a.queue, c)
+		calls = append(calls, c)
+	}
+	a.progress()
+	if len(a.slots) != 3 {
+		t.Fatalf("setup: owner issued %d of 3", len(a.slots))
+	}
+	if got := da.syncs - before; got != 1 {
+		t.Fatalf("the owner issued 3 queued transactions with %d synchronous transactions", got)
+	}
+
+	// The follower receives all three in one packet.
+	before = db.syncs
+	b.receive(a.packet("b"))
+	if b.seen["a"] != 3 {
+		t.Fatalf("setup: follower accepted %d of 3", b.seen["a"])
+	}
+	if got := db.syncs - before; got != 1 {
+		t.Fatalf("the follower accepted a packet of 3 slots with %d synchronous transactions", got)
+	}
+	for _, c := range calls {
+		complete(t, []*machine{a, b}, c)
+	}
+}
+
+// P3 (journal half). The journal row of a slot repeated every value of its
+// patch, which the record rows written in the same transaction already hold.
+// YogaDB flushes its value log for each large value, so that duplicate was
+// one extra flush per slot. A journal row only has to say which keys the
+// slot touched: recovery takes their values from the witness's records.
+func TestReviewP3_JournalRowCarriesNoValues(t *testing.T) {
+	payload := make([]byte, 4096)
+	s := Slot{Origin: "member-a-incarnation", Seq: 7, Generation: 3, Clock: 99,
+		Patch: []Change{{"some/key", &Value{Key: "some/key", Val: payload, Vtyp: 7, Hlc: 99}}}}
+	if n := len(encodeJournal(s)); n > 64 {
+		t.Fatalf("the journal row of a one-key slot is %d bytes; with a 4 KiB value it must stay small enough for YogaDB to keep inline (64)", n)
+	}
+}
+
+// Recovery from disks whose journals hold keys only must select exactly the
+// cut that the full slots give. Three followers hold different prefixes of
+// one owner's pipeline, with overwrites, a deletion and a key that a later
+// slot leaves alone.
+func TestReviewP3_KeyOnlyJournalRecoversTheSameCut(t *testing.T) {
+	cp := Checkpoint{Roster: testRoster("a", "b", "c", "d"), Clock: 1,
+		Keys: map[string]*Value{"gone": {Key: "gone", Val: []byte("g"), Vtyp: 7, Hlc: 1}}}
+	a := newMachine("a", cp, nil, func() bool { return true })
+	var disks []*replicaStore
+	var followers []*machine
+	for _, id := range []string{"b", "c", "d"} {
+		d, m := stored(t, id, cp)
+		disks, followers = append(disks, d), append(followers, m)
+	}
+	pipeline := []Transaction{
+		{txPut("x", "1"), txPut("y", "1")},
+		{txPut("x", "2"), {Kind: Delete, Key: "gone"}},
+		{txGet("x"), txPut("z", "3")},
+		{txPut("y", "4"), {Kind: Delete, Key: "z"}},
+	}
+	// b gets one slot, c gets three, d gets all four.
+	deliver := [][]int{{0}, {0, 1, 2}, {0, 1, 2, 3}}
+	for i, tx := range pipeline {
+		submit(t, a, tx)
+		pkt := a.packet("")
+		for f, upTo := range deliver {
+			if slices.Contains(upTo, i) {
+				p := pkt
+				p.To = followers[f].id
+				p.Slots = []Slot{a.slots[i].slot}
+				followers[f].receive(p)
+			}
+		}
+	}
+	for f, m := range followers {
+		if int(m.seen["a"]) != len(deliver[f]) {
+			t.Fatalf("setup: %s holds %d slots, want %d", m.id, m.seen["a"], len(deliver[f]))
+		}
+	}
+	// Every order of witnesses, from memory (full slots) and from disk.
+	orders := [][]int{{0, 1, 2}, {2, 1, 0}, {1, 0, 2}, {0, 2, 1}}
+	for _, order := range orders {
+		var fromRAM, fromDisk []Snapshot
+		for _, f := range order {
+			fromRAM = append(fromRAM, followers[f].image(true))
+			snap, err := disks[f].snapshot(len(fromDisk) == 0) // only the baseline ships records
+			if err != nil {
+				t.Fatal(err)
+			}
+			fromDisk = append(fromDisk, snap)
+		}
+		want, err := recoverCut(nil, fromRAM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := recoverCut(nil, fromDisk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		same := func(a, b *Value) bool { return a.Key == b.Key && a.Hlc == b.Hlc && matchesPayload(a, b) }
+		if !maps.EqualFunc(got, want, same) {
+			t.Fatalf("witness order %v: cut from disk %v differs from the cut of the full slots %v", order, got, want)
+		}
+		if !matchesPayload(got["x"], word("2")) || !matchesPayload(got["y"], word("4")) || got["z"] != nil || got["gone"] != nil {
+			t.Fatalf("witness order %v: recovered %v", order, got)
+		}
 	}
 }

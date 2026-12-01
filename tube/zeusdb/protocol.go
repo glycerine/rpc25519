@@ -101,6 +101,7 @@ type machine struct {
 	journal                     map[string]map[uint64]Slot
 	peers                       map[string]Packet // only cumulative watermarks are retained
 	slots                       []outstanding
+	staged                      []Slot // issued in this pass, applied in memory, not yet durable
 	queue                       []*call
 	nextTicket, mark, directive uint64
 	grant, afterGrant           Ticket
@@ -176,13 +177,27 @@ func (m *machine) answer(c *call, res Result) {
 	}
 	c.result <- callResult{res: res}
 }
-func (m *machine) install(s Slot) bool {
+
+// install accepts slots from another origin: durable first, then visible in
+// memory, all of them or none.
+func (m *machine) install(slots ...Slot) bool {
+	if len(slots) == 0 {
+		return true
+	}
 	if m.disk != nil {
-		if err := m.disk.accept(s); err != nil {
+		if err := m.disk.accept(slots...); err != nil {
 			m.err = err
 			return false
 		}
 	}
+	for _, s := range slots {
+		m.apply(s)
+	}
+	return true
+}
+
+// apply makes an accepted slot this member's speculative state.
+func (m *machine) apply(s Slot) {
 	if m.journal[s.Origin] == nil {
 		m.journal[s.Origin] = map[uint64]Slot{}
 	}
@@ -198,6 +213,24 @@ func (m *machine) install(s Slot) bool {
 	}
 	m.clock = max(m.clock, s.Clock)
 	m.seen[s.Origin] = s.Seq
+}
+
+// commit makes the slots this member issued in the current pass durable in
+// one transaction. A later call in the pass was evaluated on top of an
+// earlier one, so they are applied in memory as they are issued and written
+// together here, before any of them can leave this member or count toward
+// its own acceptance. If the write fails the machine is dead: m.err stops
+// every path that could expose them.
+func (m *machine) commit() bool {
+	staged := m.staged
+	m.staged = nil
+	if len(staged) == 0 || m.disk == nil {
+		return true
+	}
+	if err := m.disk.accept(staged...); err != nil {
+		m.err = err
+		return false
+	}
 	return true
 }
 func (m *machine) validate(origin string, hi uint64) bool {
@@ -206,10 +239,7 @@ func (m *machine) validate(origin string, hi uint64) bool {
 		return true
 	}
 	if m.disk != nil {
-		if err := m.disk.validate(origin, lo, hi); err != nil {
-			m.err = err
-			return false
-		}
+		m.disk.retire(origin, lo, hi)
 	}
 	for seq := lo; seq < hi; {
 		seq++
@@ -247,10 +277,8 @@ func (m *machine) issue(c *call) {
 	for _, k := range c.keys {
 		s.Patch = append(s.Patch, Change{k, patch[k]})
 	}
-	if !m.install(s) {
-		c.result <- callResult{err: errors.Join(ErrOutcomeUnknown, m.err)}
-		return
-	}
+	m.apply(s)
+	m.staged = append(m.staged, s)
 	m.slots = append(m.slots, outstanding{s, c, res})
 }
 func (m *machine) remember(t Ticket) {
@@ -297,6 +325,7 @@ func (m *machine) handoff(step uint64, t Ticket) {
 		c := m.queue[0]
 		m.queue = slices.Delete(m.queue, 0, 1)
 		m.issue(c)
+		m.commit()
 	}
 }
 func (m *machine) advanceDirectory() {
@@ -405,6 +434,7 @@ func (m *machine) admit() {
 		m.queue = slices.Delete(m.queue, 0, 1)
 		m.issue(c)
 	}
+	m.commit()
 }
 func (m *machine) request() Ticket {
 	if len(m.queue) > 0 && m.queue[0].ticket != 0 {
@@ -421,8 +451,9 @@ func (m *machine) packet(to string) Packet {
 	if m.id == m.driver {
 		p.Directive, p.Grant = m.directive, m.grant
 	}
+	durable := m.seen[m.id] - uint64(len(m.staged))
 	for _, s := range m.slots {
-		if s.slot.Seq > m.peers[to].Accepted {
+		if s.slot.Seq > m.peers[to].Accepted && s.slot.Seq <= durable {
 			p.Slots = append(p.Slots, s.slot)
 		}
 	}
@@ -443,8 +474,10 @@ func (m *machine) receive(p Packet) {
 	if m.id == m.driver && p.Request.Origin == p.From {
 		m.remember(p.Request)
 	}
+	var batch []Slot
+	next := m.seen[p.From]
 	for _, s := range p.Slots {
-		if s.Origin != p.From || s.Seq != m.seen[p.From]+1 || s.Generation != generation(m.mark) {
+		if s.Origin != p.From || s.Seq != next+1 || s.Generation != generation(m.mark) {
 			continue
 		}
 		valid := len(s.Patch) > 0
@@ -457,9 +490,11 @@ func (m *machine) receive(p Packet) {
 		if !valid {
 			continue
 		}
-		if !m.install(s) {
-			return
-		}
+		batch = append(batch, s)
+		next = s.Seq
+	}
+	if !m.install(batch...) {
+		return
 	}
 	if !m.validate(p.From, min(p.Published, m.seen[p.From])) {
 		return

@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/glycerine/rpc25519/tube"
 	"github.com/glycerine/vfs"
@@ -33,6 +35,34 @@ type replicaStore struct {
 	db    *yogadb.FlexDB
 	lock  io.Closer
 	view  diskView
+	// Counters for tests and diagnostics. Each committed write transaction
+	// is at least one synchronous flush of the YogaDB log.
+	syncs       int
+	syncTime    time.Duration
+	lastInstall installStats
+	// retired names journal rows whose slots have been validated. They are
+	// deleted with the next write, or by flushRetired when there is none.
+	retired []retiredRows
+}
+
+// retiredRows is the journal of one origin for sequences in (lo, hi].
+type retiredRows struct {
+	origin string
+	lo, hi uint64
+}
+
+// installStats says what the last install did to the record rows.
+type installStats struct{ kept, written, removed int }
+
+// update runs one write transaction and counts it when it commits.
+func (d *replicaStore) update(fn func(tx *yogadb.WriteTx) error) error {
+	start := time.Now()
+	err := d.db.Update(fn)
+	if err == nil {
+		d.syncs++
+		d.syncTime += time.Since(start)
+	}
+	return err
 }
 
 func dataPath(m *tube.RMember) (string, error) {
@@ -156,7 +186,7 @@ func openStore(id, path, cluster, tablespace string, noDisk bool) (store *replic
 		d.clock = tube.HLC(binary.BigEndian.Uint64(raw))
 	}
 	d.view.Joined = append(d.view.Joined, id)
-	if err = d.db.Update(func(tx *yogadb.WriteTx) error { return putEncoded(tx, "view", d.view) }); err != nil {
+	if err = d.update(func(tx *yogadb.WriteTx) error { return putEncoded(tx, "view", d.view) }); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -187,6 +217,72 @@ func slotKey(o string, j uint64) string {
 	return "j" + o + string(binary.BigEndian.AppendUint64(nil, j))
 }
 
+// encodeJournal is the journal row of a slot: its generation, its clock and
+// the keys it touched. The values are not repeated. They are in the record
+// rows that the same transaction writes, and YogaDB flushes its value log
+// for every large value, so a copy here would cost a flush per slot. A small
+// row stays inline.
+func encodeJournal(s Slot) []byte {
+	b := binary.AppendUvarint(nil, s.Generation)
+	b = binary.AppendUvarint(b, uint64(s.Clock))
+	b = binary.AppendUvarint(b, uint64(len(s.Patch)))
+	for _, c := range s.Patch {
+		b = binary.AppendUvarint(b, uint64(len(c.Key)))
+		b = append(b, c.Key...)
+	}
+	return b
+}
+
+// decodeJournal reads a journal row back as a slot whose patch names its
+// keys. snapshot fills in the values.
+func decodeJournal(row string, b []byte) (Slot, error) {
+	bad := errors.New("invalid ZeusDB journal row")
+	if len(row) < 1+8 {
+		return Slot{}, bad
+	}
+	s := Slot{Origin: row[1 : len(row)-8], Seq: binary.BigEndian.Uint64([]byte(row[len(row)-8:]))}
+	next := func() (uint64, bool) {
+		v, n := binary.Uvarint(b)
+		if n <= 0 {
+			return 0, false
+		}
+		b = b[n:]
+		return v, true
+	}
+	generation, ok1 := next()
+	clock, ok2 := next()
+	count, ok3 := next()
+	if !ok1 || !ok2 || !ok3 || clock > math.MaxInt64 || count > uint64(len(b)) {
+		return Slot{}, bad
+	}
+	s.Generation, s.Clock = generation, tube.HLC(clock)
+	s.Patch = make([]Change, 0, count)
+	for range count {
+		size, ok := next()
+		if !ok || size > uint64(len(b)) {
+			return Slot{}, bad
+		}
+		s.Patch = append(s.Patch, Change{Key: string(b[:size])})
+		b = b[size:]
+	}
+	if len(b) != 0 {
+		return Slot{}, bad
+	}
+	return s, nil
+}
+
+// getValue reads one record row.
+func getValue(tx *yogadb.ReadOnlyTx, key string) (*Value, error) {
+	b, found, vtyp, _, err := tx.Get("k" + key)
+	if err != nil || !found {
+		return nil, err
+	}
+	if len(b) < 8 {
+		return nil, fmt.Errorf("missing HLC in ZeusDB record %q", key)
+	}
+	return &Value{Key: key, Val: bytes.Clone(b[8:]), Hlc: tube.HLC(binary.BigEndian.Uint64(b)), Vtyp: vtyp}, nil
+}
+
 // The row key and native Vtyp hold two fields of Value. YogaDB assigns its
 // own local HLC on Put, so encode the owner's HLC alongside the payload.
 func putValue(tx *yogadb.WriteTx, key string, v *Value) error {
@@ -204,35 +300,85 @@ func putClock(tx *yogadb.WriteTx, clock tube.HLC) error {
 	return err
 }
 
-func (d *replicaStore) accept(s Slot) error {
-	err := d.db.Update(func(tx *yogadb.WriteTx) error {
-		for _, c := range s.Patch {
-			if c.Value == nil {
-				if err := tx.Delete("k" + c.Key); err != nil {
-					return err
-				}
-			} else if err := putValue(tx, c.Key, c.Value); err != nil {
-				return err
-			}
-		}
-		if s.Clock > d.clock {
-			if err := putClock(tx, s.Clock); err != nil {
-				return err
-			}
-		}
-		if err := putEncoded(tx, slotKey(s.Origin, s.Seq), s); err != nil {
+// accept installs slots, in the order given, in one transaction: either
+// every one of them is durable afterwards or none is. Journal rows retired
+// since the last write are deleted in the same transaction.
+func (d *replicaStore) accept(slots ...Slot) error {
+	if len(slots) == 0 {
+		return nil
+	}
+	clock := d.clock
+	err := d.update(func(tx *yogadb.WriteTx) error {
+		if err := d.dropRetired(tx); err != nil {
 			return err
 		}
-		_, err := tx.Put("p"+s.Origin, binary.BigEndian.AppendUint64(nil, s.Seq), 0)
-		return err
+		for _, s := range slots {
+			for _, c := range s.Patch {
+				if c.Value == nil {
+					if err := tx.Delete("k" + c.Key); err != nil {
+						return err
+					}
+				} else if err := putValue(tx, c.Key, c.Value); err != nil {
+					return err
+				}
+			}
+			clock = max(clock, s.Clock)
+			if _, err := tx.Put(slotKey(s.Origin, s.Seq), encodeJournal(s), 0); err != nil {
+				return err
+			}
+			if _, err := tx.Put("p"+s.Origin, binary.BigEndian.AppendUint64(nil, s.Seq), 0); err != nil {
+				return err
+			}
+		}
+		if clock > d.clock {
+			return putClock(tx, clock)
+		}
+		return nil
 	})
 	if err == nil {
-		d.clock = max(d.clock, s.Clock)
+		d.clock = clock
+		d.retired = d.retired[:0]
 	}
 	return err
 }
+
+// retire records that the slots of origin in (lo, hi] are validated. Their
+// journal rows are not needed again: recovery replays a journal slot only
+// above the baseline's prefix, and a validated slot is installed, and so
+// below that prefix, at every member. Deleting them can therefore wait for
+// the next transaction instead of costing a synchronous one of its own.
+func (d *replicaStore) retire(origin string, lo, hi uint64) {
+	d.retired = append(d.retired, retiredRows{origin, lo, hi})
+}
+
+func (d *replicaStore) dropRetired(tx *yogadb.WriteTx) error {
+	for _, r := range d.retired {
+		for i := r.lo; i < r.hi; {
+			i++
+			if err := tx.Delete(slotKey(r.origin, i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// flushRetired deletes retired journal rows when no write has come along to
+// carry them. The service calls it from its repair tick.
+func (d *replicaStore) flushRetired() error {
+	if len(d.retired) == 0 {
+		return nil
+	}
+	err := d.update(d.dropRetired)
+	if err == nil {
+		d.retired = d.retired[:0]
+	}
+	return err
+}
+
+// validate deletes journal rows at once. The machine uses retire instead.
 func (d *replicaStore) validate(origin string, lo, hi uint64) error {
-	return d.db.Update(func(tx *yogadb.WriteTx) error {
+	return d.update(func(tx *yogadb.WriteTx) error {
 		for i := lo; i < hi; {
 			i++
 			if err := tx.Delete(slotKey(origin, i)); err != nil {
@@ -263,11 +409,7 @@ func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
 		var scanErr error
 		tx.AscendRange("j", "k", func(k string, b []byte, _ uint64, _ yogadb.HLC) bool {
 			var s Slot
-			if scanErr = decode(b, &s); scanErr != nil {
-				return false
-			}
-			if k != slotKey(s.Origin, s.Seq) {
-				scanErr = errors.New("misplaced ZeusDB slot")
+			if s, scanErr = decodeJournal(k, b); scanErr != nil {
 				return false
 			}
 			snap.Pending = append(snap.Pending, s)
@@ -284,8 +426,28 @@ func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
 			snap.Seen[k[1:]] = binary.BigEndian.Uint64(b)
 			return true
 		})
-		if scanErr != nil || !full {
+		// A journal row names the keys its slot touched. This store holds a
+		// contiguous prefix of each origin's slots, so its current record for
+		// such a key is the value after the last of them. Replaying the
+		// pending slots in order with those values ends in the same store as
+		// replaying the original patches.
+		fill := func(record func(string) (*Value, error)) error {
+			for i := range snap.Pending {
+				for j := range snap.Pending[i].Patch {
+					v, err := record(snap.Pending[i].Patch[j].Key)
+					if err != nil {
+						return err
+					}
+					snap.Pending[i].Patch[j].Value = v
+				}
+			}
+			return nil
+		}
+		if scanErr != nil {
 			return scanErr
+		}
+		if !full {
+			return fill(func(key string) (*Value, error) { return getValue(tx, key) })
 		}
 		tx.AscendRange("k", "l", func(k string, b []byte, t uint64, _ yogadb.HLC) bool {
 			key := k[1:]
@@ -297,24 +459,48 @@ func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
 			snap.Keys[key] = &Value{Key: key, Val: bytes.Clone(b[8:]), Hlc: version, Vtyp: t}
 			return true
 		})
-		return scanErr
+		if scanErr != nil {
+			return scanErr
+		}
+		return fill(func(key string) (*Value, error) { return snap.Keys[key], nil })
 	})
 	return snap, err
 }
+
+// install makes the store hold exactly the checkpoint, as member id of its
+// roster, in one transaction. The store already holds the image of the view
+// being replaced, so only the difference is written: a record that is already
+// on disk with the same version, type and bytes is left alone. The previous
+// view's journal and watermarks go.
 func (d *replicaStore) install(id string, cp Checkpoint) error {
 	v := diskView{Cluster: d.view.Cluster, Tablespace: d.view.Tablespace, Owner: id, Roster: cp.Roster}
-	err := d.db.Update(func(tx *yogadb.WriteTx) error {
+	var stats installStats
+	err := d.update(func(tx *yogadb.WriteTx) error {
+		stats = installStats{}
 		// Clear(true) changes YogaDB's rollback baseline. Individual Deletes
 		// keep the old view recoverable until this transaction commits.
 		var stale []string
-		tx.Ascend("", func(k string, _ []byte, _ uint64, _ yogadb.HLC) bool {
-			if k != "view" {
-				stale = append(stale, k)
+		current := make(map[string]bool, len(cp.Keys))
+		tx.Ascend("", func(row string, b []byte, vtyp uint64, _ yogadb.HLC) bool {
+			switch {
+			case row == "view" || row == "clock":
+			case strings.HasPrefix(row, "k"):
+				key := row[1:]
+				want := cp.Keys[key]
+				if want != nil && len(b) >= 8 && tube.HLC(binary.BigEndian.Uint64(b)) == want.Hlc &&
+					vtyp == want.Vtyp && bytes.Equal(b[8:], want.Val) {
+					current[key] = true
+				} else if want == nil {
+					stale = append(stale, row)
+					stats.removed++
+				}
+			default:
+				stale = append(stale, row)
 			}
 			return true
 		})
-		for _, k := range stale {
-			if err := tx.Delete(k); err != nil {
+		for _, row := range stale {
+			if err := tx.Delete(row); err != nil {
 				return err
 			}
 		}
@@ -323,9 +509,14 @@ func (d *replicaStore) install(id string, cp Checkpoint) error {
 			if v == nil {
 				return errors.New("invalid nil checkpoint value")
 			}
+			if current[k] {
+				stats.kept++
+				continue
+			}
 			if err := putValue(tx, k, v); err != nil {
 				return err
 			}
+			stats.written++
 		}
 		if err := putClock(tx, cp.Clock); err != nil {
 			return err
@@ -335,6 +526,8 @@ func (d *replicaStore) install(id string, cp Checkpoint) error {
 	if err == nil {
 		d.clock = cp.Clock
 		d.view = v
+		d.lastInstall = stats
+		d.retired = d.retired[:0] // their rows went with the journal
 	}
 	return err
 }

@@ -258,6 +258,18 @@ func (s *Service) Run(ctx context.Context) error {
 			return ErrUnavailable
 		case f := <-s.events:
 			f()
+			// Take what else is already waiting before the pass below, so
+			// that calls submitted together are admitted, and made durable,
+			// together.
+		waiting:
+			for range window {
+				select {
+				case g := <-s.events:
+					g()
+				default:
+					break waiting
+				}
+			}
 		case g := <-s.member.OperatingLeaseRenewCh:
 			if !g.Vers.CzarLeaseUntilTm.IsZero() && !g.Until.After(g.Vers.CzarLeaseUntilTm) &&
 				(g.Vers.VersionGT(&s.grant.Vers) || g.Vers.VersionEqual(&s.grant.Vers) && g.Until.After(s.grant.Until)) {
@@ -276,6 +288,11 @@ func (s *Service) Run(ctx context.Context) error {
 			}
 		case <-tick.C:
 			retry = true
+			if s.disk != nil {
+				if err := s.disk.flushRetired(); err != nil {
+					s.storageErr = err
+				}
+			}
 		}
 		if !s.leased() {
 			continue

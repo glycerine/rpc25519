@@ -97,6 +97,20 @@ func benchmarkTransactions(b *testing.B) {
 			}
 
 			b.ReportAllocs()
+			// Synchronous store transactions at the owner (replica 0) and at a
+			// follower, to show what a commit costs on this disk.
+			storeCost := func() (syncs [2]int, spent [2]time.Duration) {
+				for i := range syncs {
+					p := peers[i]
+					_ = p.onLoop(b.Context(), func() {
+						if p.disk != nil {
+							syncs[i], spent[i] = p.disk.syncs, p.disk.syncTime
+						}
+					})
+				}
+				return
+			}
+			syncsBefore, spentBefore := storeCost()
 			b.ResetTimer()
 			var workers sync.WaitGroup
 			for i, client := range clients {
@@ -128,6 +142,12 @@ func benchmarkTransactions(b *testing.B) {
 			b.StopTimer()
 			if !b.Failed() {
 				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "txn/s")
+				syncsAfter, spentAfter := storeCost()
+				if owner := syncsAfter[0] - syncsBefore[0]; owner > 0 {
+					b.ReportMetric(float64(owner)/float64(b.N), "owner-syncs/txn")
+					b.ReportMetric(float64(syncsAfter[1]-syncsBefore[1])/float64(b.N), "follower-syncs/txn")
+					b.ReportMetric(float64((spentAfter[0]-spentBefore[0]).Microseconds())/float64(owner)/1000, "ms/owner-sync")
+				}
 			}
 		})
 	}
