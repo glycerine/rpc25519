@@ -61,6 +61,5 @@ func waitInstalled(t testing.TB, s *Service, n int) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	cp, ver, e := s.store.Load(context.Background())
-	t.Fatalf("no leased %d-member installation on %s; target=%v store=%+v v=%d err=%v", n, s.replica.id, s.replica.target(), cp, ver, e)
+	t.Fatalf("no leased %d-member installation on %s; target=%v last attempt: %v", n, s.replica.id, s.replica.target(), s.activationErr())
 }

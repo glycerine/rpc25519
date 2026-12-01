@@ -239,7 +239,8 @@ theorem boot (o : Nat → N) (req : Nat → Op) :
   · simp [initial]
   · simp [emptyBook]
 
-/-- Install the checkpoint chosen by the successful activation CAS. At this
+/-- Install the one checkpoint chosen for the view (the accepted state of a
+    sealed member, selected as a function of the members' reports). At this
     boundary all old readers have sealed or timed out. Peers that install
     late take no local steps before receiving the checkpoint. -/
 theorem migrate {o req} {s : Concrete N} {h} (m : Matches o req s h)

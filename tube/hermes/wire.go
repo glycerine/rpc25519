@@ -76,9 +76,84 @@ type Message struct {
 	State *KeyState           `zid:"6"`
 }
 
-// SnapshotReply distinguishes an uninstalled shadow from an empty sealed donor.
-type SnapshotReply struct {
-	Available   bool                 `zid:"0"`
-	Uninstalled bool                 `zid:"1"`
-	Keys        map[string]*KeyState `zid:"2"`
+// Report is what one replica holds when a view change reaches it. Once it
+// has observed the new view it accepts nothing more in the old one, so a
+// report stays true until the replica installs the new view.
+type Report struct {
+	// Installed says the replica has installed the new view already, and
+	// Plan is the plan it installed.
+	Installed bool `zid:"0"`
+	Plan      Plan `zid:"1"`
+
+	// Held says the replica's store has installed a view, and Header which.
+	// A store that is not held is empty.
+	Held   bool                `zid:"2"`
+	Header tube.RMVersionTuple `zid:"3"`
+	// Exact says the replica ran the Header view in this process and so
+	// knows which of its keys it has not seen validated. A process that
+	// restarted on its predecessor's store does not. Pending holds the
+	// accepted states of those keys.
+	Exact   bool                 `zid:"4"`
+	Pending map[string]*KeyState `zid:"5"`
+	// Wanted holds the replica's accepted states for the keys the asker
+	// named, and Absent the named keys it holds nothing for.
+	Wanted map[string]*KeyState `zid:"6"`
+	Absent []string             `zid:"7"`
+	Clock  tube.HLC             `zid:"8"`
+}
+
+// Plan says how the members of a new view arrive at the one image it starts
+// from. It is a function of their reports, so every member computes the same
+// one.
+type Plan struct {
+	// Genesis: no member holds anything and the tablespace's founder is
+	// among them. The image is empty.
+	Genesis bool `zid:"0"`
+	// Base is the newest view installed by a replica that the membership
+	// service vouches for as current. The image is the accepted state of one
+	// store at Base, the Donor.
+	Base  tube.RMVersionTuple `zid:"1"`
+	Donor string              `zid:"2"`
+	// Exact says the donor knew which of its keys were unvalidated, and Patch
+	// holds its accepted states for them. Every other key of the donor is
+	// validated, and so is held, in the same state, by every store at Base
+	// that has that key validated too.
+	Exact bool                 `zid:"3"`
+	Patch map[string]*KeyState `zid:"4"`
+	Clock tube.HLC             `zid:"5"`
+}
+
+// ReportRequest asks what a replica holds for the change to View, and for
+// its accepted states of Keys.
+type ReportRequest struct {
+	View tube.RMVersionTuple `zid:"0"`
+	Keys []string            `zid:"1"`
+}
+
+// ImageRequest asks for the key states after key After, or from the start.
+type ImageRequest struct {
+	View   tube.RMVersionTuple `zid:"0"`
+	After  string              `zid:"1"`
+	Resume bool                `zid:"2"`
+}
+
+type ImageRow struct {
+	Key   string    `zid:"0"`
+	State *KeyState `zid:"1"`
+}
+
+type ImagePage struct {
+	Rows []ImageRow `zid:"0"`
+	More bool       `zid:"1"`
+}
+
+// SyncRequest asks a replica to push the store directory of View, which it
+// has installed, into Dir on the asker's node.
+type SyncRequest struct {
+	View tube.RMVersionTuple `zid:"0"`
+	Dir  string              `zid:"1"`
+}
+
+type SyncReply struct {
+	Sent int64 `zid:"0"`
 }

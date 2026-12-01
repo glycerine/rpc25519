@@ -35,7 +35,25 @@ var ErrOutcomeUnknown = errors.New("ZeusDB transaction outcome unknown")
 type Roster struct {
 	View            tube.RMVersionTuple
 	Members, Routes map[string]string
+	// Tenure is what the membership service vouches for, by member: the
+	// view since which that member's node has been in the roster without a
+	// break. Recovery uses it to tell a current store from a stale one.
+	Tenure map[string]Tenure
 }
+
+// Tenure mirrors the tenure fields of tube.PeerDetailPlus. A zero Epoch
+// means the membership service does not vouch for the member.
+type Tenure struct {
+	Epoch, Version int64
+	// Founder marks the incarnation that created the tablespace's membership
+	// and has been in every view since. Only it may start the tablespace
+	// empty.
+	Founder bool
+}
+
+// Checkpoint is the image a view starts from, as one member installs it.
+// It never leaves the member: recovery agrees on a Plan, and each member
+// derives the image from its own store or copies it from a peer.
 type Checkpoint struct {
 	Roster Roster
 	Keys   map[string]*Value
@@ -110,21 +128,49 @@ type machine struct {
 	disk                        *replicaStore
 	err                         error
 	leased                      func() bool
+	// barrier holds back every answer and every new slot until this member
+	// has heard from all the others in this view. A packet in a view comes
+	// only from a member that has installed it, so past the barrier the
+	// image this view started from is durable at every member. Until then
+	// a later view may still be recovered without it. Service sets it.
+	barrier bool
 }
 
 func newMachine(id string, cp Checkpoint, disk *replicaStore, leased func() bool) *machine {
-	ids := slices.Sorted(maps.Keys(cp.Roster.Members))
-	m := &machine{
-		clock: cp.Clock, id: id, driver: ids[0], roster: cp.Roster, ids: ids, disk: disk, leased: leased,
-		keys: make(map[string]*Value, len(cp.Keys)), stamp: make(map[string]position),
+	keys := make(map[string]*Value, len(cp.Keys))
+	clock := cp.Clock
+	for key, value := range cp.Keys {
+		keys[key] = value
+		clock = max(clock, value.Hlc)
+	}
+	return newMachineOver(id, cp.Roster, clock, keys, disk, leased)
+}
+
+// newMachineOver starts a view on a record map that the machine takes over.
+// clock is at least the version of every record in it.
+func newMachineOver(id string, roster Roster, clock tube.HLC, keys map[string]*Value, disk *replicaStore, leased func() bool) *machine {
+	ids := slices.Sorted(maps.Keys(roster.Members))
+	if keys == nil {
+		keys = map[string]*Value{}
+	}
+	return &machine{
+		clock: clock, id: id, driver: ids[0], roster: roster, ids: ids, disk: disk, leased: leased,
+		keys: keys, stamp: make(map[string]position),
 		owners: make(map[string]string), seen: make(map[string]uint64), val: make(map[string]uint64),
 		journal: make(map[string]map[uint64]Slot), peers: make(map[string]Packet), completed: make(map[string]uint64),
 	}
-	for key, value := range cp.Keys {
-		m.keys[key] = value
-		m.clock = max(m.clock, value.Hlc)
-	}
-	return m
+}
+
+// ready reports whether this member has heard from every other member in
+// this view. See machine.barrier.
+func (m *machine) ready() bool {
+	return !m.barrier || len(m.peers) == len(m.ids)-1
+}
+
+// pristine reports whether this member still holds exactly the image the
+// view started from: it has accepted no slot and issued none.
+func (m *machine) pristine() bool {
+	return len(m.seen) == 0 && len(m.staged) == 0 && len(m.slots) == 0
 }
 
 // image is what replicaStore.snapshot would read back from this machine's
@@ -132,7 +178,7 @@ func newMachine(id string, cp Checkpoint, disk *replicaStore, leased func() bool
 // the accepted slots not yet validated, and the accepted clock. A RAM-only
 // replica serves it once the machine has been deposed.
 func (m *machine) image(full bool) Snapshot {
-	snap := Snapshot{Available: true, Clock: m.clock, Seen: maps.Clone(m.seen)}
+	snap := Snapshot{Clock: m.clock, Seen: maps.Clone(m.seen)}
 	for _, slots := range m.journal {
 		for _, s := range slots {
 			snap.Pending = append(snap.Pending, s)
@@ -408,6 +454,9 @@ func (m *machine) progress() {
 // owns waits here for the release or for a free slot, and a read of a
 // validated footprint is sampled in any ownership phase.
 func (m *machine) admit() {
+	if !m.ready() {
+		return // nothing is answered or issued behind the barrier
+	}
 	for len(m.queue) > 0 && m.leased() && m.err == nil {
 		c := m.queue[0]
 		if c.ticket != 0 {

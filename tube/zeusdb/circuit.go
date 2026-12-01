@@ -4,12 +4,14 @@ import (
 	"context"
 
 	"errors"
+	"maps"
 	"net/url"
-
+	"slices"
 	"sync"
 	"time"
 
 	rpc "github.com/glycerine/rpc25519"
+	"github.com/glycerine/rpc25519/tube"
 )
 
 // A member's application peer shares the Tube client's rpc25519 server.
@@ -19,20 +21,78 @@ const servicePrefix = "zeusdb-"
 
 const (
 	exchangeOp = iota + 1
-	snapshotOp
+	reportOp   // what a member holds when a view change reaches it
+	imageOp    // one page of the image a view starts from
 	replyOp
 	unavailableOp
-	reportOp // a snapshot without the record image
+	syncOp // push your store directory to me (dirsync.go)
 )
 const circuitTimeout = time.Second
 
-// A full snapshot is the whole database in one fragment. It gets a budget of
-// its own instead of the one second that bounds a protocol exchange.
-const snapshotTimeout = 30 * time.Second
+// imagePageBytes bounds the record bytes in one page of an image copy, well
+// inside what one fragment may carry. A database of any size is copied page
+// by page.
+const imagePageBytes = 256 << 10
 
-// snapshotFunc asks the incarnation id at addr for its sealed image of the
-// source view: every record when full, otherwise prefixes and pending slots.
-type snapshotFunc func(ctx context.Context, id, addr string, source Roster, full bool) (Snapshot, error)
+// reportFunc asks the incarnation id at addr what it holds for the change to
+// view. imageFunc copies from it the image that view starts from; it answers
+// only if it has installed the view.
+type reportFunc func(ctx context.Context, id, addr string, view tube.RMVersionTuple) (Report, error)
+type imageFunc func(ctx context.Context, id, addr string, view tube.RMVersionTuple) (map[string]*Value, error)
+
+// imageRequest asks for the records after key After, or from the start.
+type imageRequest struct {
+	View   tube.RMVersionTuple
+	After  string
+	Resume bool
+}
+
+type imagePage struct {
+	Rows []*Value
+	More bool
+}
+
+// imagePages is the key order of one machine's starting image, built when
+// the first page is asked for.
+type imagePages struct {
+	of   *machine
+	keys []string
+}
+
+// page runs on the event loop. A member serves the image only while it
+// holds exactly that: it has installed the view and has accepted and issued
+// nothing in it. That lasts until every member has installed, which is as
+// long as anyone can need a copy. The records do not change in that time,
+// so the pages of one copy are consistent.
+func (s *Service) page(q imageRequest) (imagePage, bool) {
+	if s.m == nil || s.fatal() != nil || !s.m.roster.View.VersionEqual(&q.View) || !s.m.pristine() {
+		return imagePage{}, false
+	}
+	if s.pages == nil || s.pages.of != s.m {
+		s.pages = &imagePages{of: s.m, keys: slices.Sorted(maps.Keys(s.m.keys))}
+	}
+	keys := s.pages.keys
+	from := 0
+	if q.Resume {
+		from, _ = slices.BinarySearch(keys, q.After)
+		if from < len(keys) && keys[from] == q.After {
+			from++
+		}
+	}
+	var out imagePage
+	size := 0
+	for from < len(keys) {
+		v := s.m.keys[keys[from]]
+		if len(out.Rows) > 0 && size+len(v.Key)+len(v.Val) > imagePageBytes {
+			break
+		}
+		out.Rows = append(out.Rows, v)
+		size += len(v.Key) + len(v.Val)
+		from++
+	}
+	out.More = from < len(keys)
+	return out, true
+}
 
 type circuitPeer struct {
 	svc    *Service
@@ -300,7 +360,6 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 		return false
 	}
 	var out any
-	limit := circuitTimeout
 	switch f.FragOp {
 	case exchangeOp:
 		var in Packet
@@ -317,29 +376,43 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 		}); err != nil {
 			return false
 		}
-	case snapshotOp, reportOp:
-		var v Roster
-		if decode(f.Payload, &v) != nil {
+	case reportOp:
+		var view tube.RMVersionTuple
+		if decode(f.Payload, &view) != nil {
 			return false
 		}
-		full := f.FragOp == snapshotOp
-		if full {
-			limit = snapshotTimeout
-		}
 		if err := s.onLoop(p.ctx, func() {
-			if s.observed == nil {
+			if s.observed == nil || !p.member(c, s.observed.Members) {
 				return
 			}
-			for id := range s.observed.Members {
-				if c.RemoteServiceName == servicePrefix+id {
-					if snap, e := s.witness(v, full); e == nil {
-						out = snap
-					}
-					break
-				}
+			if r, ok := s.report(view); ok {
+				out = r
 			}
 		}); err != nil {
 			return false
+		}
+	case imageOp:
+		var q imageRequest
+		if decode(f.Payload, &q) != nil {
+			return false
+		}
+		if err := s.onLoop(p.ctx, func() {
+			if s.m == nil || !p.member(c, s.m.roster.Members) {
+				return
+			}
+			if page, ok := s.page(q); ok {
+				out = page
+			}
+		}); err != nil {
+			return false
+		}
+	case syncOp:
+		var q syncRequest
+		if decode(f.Payload, &q) != nil {
+			return false
+		}
+		if reply, ok := p.give(c, q); ok {
+			out = reply
 		}
 	default:
 		return false
@@ -348,7 +421,17 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 		return sendFragment(c, unavailableOp, f.FragSubject, nil) == nil
 	}
 	b, err := encode(out)
-	return err == nil && sendFragmentWithin(c, limit, replyOp, f.FragSubject, b) == nil
+	return err == nil && sendFragment(c, replyOp, f.FragSubject, b) == nil
+}
+
+// member reports whether the circuit's far end is one of members.
+func (p *circuitPeer) member(c *rpc.Circuit, members map[string]string) bool {
+	for id := range members {
+		if c.RemoteServiceName == servicePrefix+id {
+			return true
+		}
+	}
+	return false
 }
 func (p *circuitPeer) rpc(ctx context.Context, id, addr string, op int, in, out any) error {
 	return p.rpcWithin(ctx, circuitTimeout, id, addr, op, in, out)
@@ -367,12 +450,41 @@ func (p *circuitPeer) rpcWithin(ctx context.Context, limit time.Duration, id, ad
 	}
 	return decode(f.Payload, out)
 }
-func (p *circuitPeer) snapshot(ctx context.Context, id, addr string, v Roster, full bool) (Snapshot, error) {
-	var out Snapshot
-	op, limit := reportOp, circuitTimeout
-	if full {
-		op, limit = snapshotOp, snapshotTimeout
-	}
-	err := p.rpcWithin(ctx, limit, id, addr, op, v, &out)
+func (p *circuitPeer) report(ctx context.Context, id, addr string, view tube.RMVersionTuple) (Report, error) {
+	var out Report
+	err := p.rpc(ctx, id, addr, reportOp, view, &out)
 	return out, err
+}
+
+// image copies the starting image of view from id, a page at a time.
+func (p *circuitPeer) image(ctx context.Context, id, addr string, view tube.RMVersionTuple) (map[string]*Value, error) {
+	return copyImage(view, func(q imageRequest) (page imagePage, err error) {
+		err = p.rpc(ctx, id, addr, imageOp, q, &page)
+		return
+	})
+}
+
+// copyImage assembles an image from the pages that fetch returns.
+func copyImage(view tube.RMVersionTuple, fetch func(imageRequest) (imagePage, error)) (map[string]*Value, error) {
+	keys := map[string]*Value{}
+	q := imageRequest{View: view}
+	for {
+		page, err := fetch(q)
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range page.Rows {
+			if v == nil || q.Resume && v.Key <= q.After {
+				return nil, errors.New("invalid ZeusDB image page")
+			}
+			keys[v.Key] = v
+			q.After, q.Resume = v.Key, true
+		}
+		if !page.More {
+			return keys, nil
+		}
+		if len(page.Rows) == 0 {
+			return nil, errors.New("empty ZeusDB image page")
+		}
+	}
 }

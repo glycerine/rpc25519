@@ -120,6 +120,10 @@ type Czar struct {
 	// member that missed an epoch is locked out forever.
 	learnedLeaseEpoch int64
 
+	// myTenure is this node's own tenure while it is czar. Its detail is
+	// rebuilt at every lease renewal, so the tenure is kept here.
+	myTenure tenure
+
 	requestPingCh chan *pingReqReply
 
 	cState atomic.Int32 // czarState
@@ -703,6 +707,9 @@ func (s *Czar) handlePing(rr *pingReqReply) {
 	var updatedList *ReliableMembershipList
 	var updatedVers *RMVersionTuple
 
+	// Tenure is the czar's to give. Whatever the caller sent is replaced:
+	// a new name starts with the view that admits it, and a new incarnation
+	// of a name that never left keeps the name's tenure. See the tenure type.
 	det, ok := s.members.PeerNames.Get2(args.Det.Name)
 	if !ok {
 		////vv("args.Name('%v') is new, adding to PeerNames", args.Name)
@@ -712,16 +719,22 @@ func (s *Czar) handlePing(rr *pingReqReply) {
 		updatedVers = s.vers.Clone()
 		updatedVers.WithinCzarVersion++
 		updated = true
+		args.setTenure(tenure{epoch: updatedVers.CzarLeaseEpoch, version: updatedVers.WithinCzarVersion})
 
 	} else {
 		if identityChanged(det.Det, args.Det) {
 			////vv("args.Name('%v') details have changed, updating PeerNames", args.Name)
+			kept := tenure{epoch: det.TenureEpoch, version: det.TenureVersion}
 			det = args
 			updatedList = s.members.Clone()
 			updatedList.PeerNames.Set(args.Det.Name, args)
 			updatedVers = s.vers.Clone()
 			updatedVers.WithinCzarVersion++
 			updated = true
+			if kept.epoch <= 0 {
+				kept = tenure{epoch: updatedVers.CzarLeaseEpoch, version: updatedVers.WithinCzarVersion}
+			}
+			args.setTenure(kept)
 
 		} else {
 			// lease-extension does not increment the Version.
@@ -781,6 +794,38 @@ func (s *Czar) handlePing(rr *pingReqReply) {
 	rr.reply.Status = s.cState.Load()
 
 	////vv("czar sees Czar.Ping(cliName='%v') called with args='%v', reply with current membership list, czar replies with ='%v'", s.cliName, args, reply)
+}
+
+// readCzarKey returns the membership list last written to the czar key and
+// the key's version, or nil and zero if the key has never been written.
+func (s *Czar) readCzarKey(ctx context.Context, cli *TubeNode) (record *ReliableMembershipList, version int64, err error) {
+	ctx5, canc := context.WithTimeout(ctx, 5*time.Second)
+	defer canc()
+	var tkt *Ticket
+	if s.slow {
+		tkt, err = s.sess.Read(ctx5, Key(s.tableSpace), Key(s.keyCz), s.writeAttemptDur)
+	} else {
+		tkt, err = cli.Read(ctx5, Key(s.tableSpace), Key(s.keyCz), s.writeAttemptDur, nil)
+	}
+	if err != nil {
+		if err == ErrKeyNotFound || err.Error() == ErrKeyNotFound.Error() {
+			return nil, 0, nil
+		}
+		return nil, 0, err
+	}
+	if tkt == nil {
+		return nil, 0, fmt.Errorf("no answer reading the czar key")
+	}
+	version = tkt.VersionRead
+	if tkt.Vtype != ReliableMembershipListType || len(tkt.Val) == 0 {
+		// Not a list we can take tenure from; still the version to replace.
+		return nil, version, nil
+	}
+	record = &ReliableMembershipList{}
+	if _, err = record.UnmarshalMsg(tkt.Val); err != nil {
+		return nil, version, nil
+	}
+	return record, version, nil
 }
 
 func (s *Czar) shortRMemberSummary() (r string) {
@@ -1201,6 +1246,41 @@ fullRestart:
 				if list.CzarDet == nil {
 					panic("list.CzarDet cannot be nil!")
 				}
+
+				// Tenure comes from the list last written to the czar key,
+				// not from what we remember. Read it, and make the write
+				// below conditional on that exact version, so that the list
+				// we inherit from is the one we replace.
+				record, recordVersion, err := czar.readCzarKey(ctx, cli)
+				if err != nil {
+					vv("%v: could not read the czar key before contending: '%v'; doing full restart", name, err)
+					select {
+					case <-time.After(czar.findLeaderBackoff.next()):
+					case <-czar.Halt.ReqStop.Chan:
+						return
+					}
+					continue fullRestart
+				}
+				// Taking over from another incarnation, start from the members
+				// on record as well as the ones we remember. A process that
+				// has just started remembers nobody; it would otherwise begin
+				// alone, and every member admitted afterwards would have
+				// missed a view and lost its tenure. Members taken from the
+				// record have the usual grace period to confirm themselves
+				// (expireSilentNodes). The czar on record is left out, as its
+				// lease has run out.
+				if record != nil && record.PeerNames != nil && record.CzarDet != nil && record.CzarDet.Det != nil &&
+					record.CzarDet.Det.PeerID != cli.PeerID {
+					for was, det := range record.PeerNames.All() {
+						if was == name || was == record.CzarName {
+							continue
+						}
+						if _, known := list.PeerNames.Get2(was); !known {
+							list.PeerNames.Set(was, det.Clone())
+						}
+					}
+				}
+				inheritTenure(list, record)
 				pp("submit to CAS list = '%v'", list)
 
 				bts2, err := list.MarshalMsg(nil)
@@ -1254,12 +1334,20 @@ fullRestart:
 				}
 
 				var czarTkt *Ticket
+				// With a list on record, this is a CAS on the version read
+				// above. That is a stronger test than the lease epoch, which
+				// it replaces (Tube takes one or the other), and a mismatch
+				// is reported like any other lost race.
+				epochCAS := prevLeaseEpoch
+				if recordVersion > 0 {
+					epochCAS = 0
+				}
 				// stuck here 35 minutes huh. use a timeout.
 				ctx5, canc := context.WithTimeout(ctx, time.Second*5)
 				if czar.slow {
-					czarTkt, errCzarAttempt = czar.sess.CAS(ctx5, Key(czar.tableSpace), Key(czar.keyCz), nil, Val(bts2), czar.writeAttemptDur, ReliableMembershipListType, czar.leaseDurCzar, leaseAutoDelFalse, 0, prevLeaseEpoch)
+					czarTkt, errCzarAttempt = czar.sess.CAS(ctx5, Key(czar.tableSpace), Key(czar.keyCz), nil, Val(bts2), czar.writeAttemptDur, ReliableMembershipListType, czar.leaseDurCzar, leaseAutoDelFalse, recordVersion, epochCAS)
 				} else {
-					czarTkt, errCzarAttempt = cli.CAS(ctx5, Key(czar.tableSpace), Key(czar.keyCz), nil, Val(bts2), czar.writeAttemptDur, nil, ReliableMembershipListType, czar.leaseDurCzar, leaseAutoDelFalse, 0, prevLeaseEpoch)
+					czarTkt, errCzarAttempt = cli.CAS(ctx5, Key(czar.tableSpace), Key(czar.keyCz), nil, Val(bts2), czar.writeAttemptDur, nil, ReliableMembershipListType, czar.leaseDurCzar, leaseAutoDelFalse, recordVersion, epochCAS)
 				}
 				canc()
 
@@ -1335,6 +1423,16 @@ fullRestart:
 						vers2.WithinCzarVersion = vers.WithinCzarVersion
 					}
 					//vers = vers2 // avoid confusion with old stale vers below if we print
+
+					// Whoever the recorded list did not vouch for starts
+					// its tenure with our first view. We founded the table
+					// if this write created the key.
+					if record == nil && czarTkt.LeaseEpoch == 1 && len(czarTkt.PrevLeaseVal) == 0 {
+						list.CzarDet.Founder = true
+					}
+					startTenure(list, vers2.CzarLeaseEpoch, vers2.WithinCzarVersion)
+					czar.myTenure = list.CzarDet.tenure()
+					czar.myDetail.setTenure(czar.myTenure)
 
 					err = czar.setVersUpcall(vers2, list, "primary transition into AmCzar") // AmCzar. does upcall for us.
 					if err != nil {
@@ -1533,6 +1631,7 @@ fullRestart:
 					// naw, I think that does not apply to the czar,
 					// who gives out leases and only itself lease from the Tube/Raft cluster.
 					czar.myDetail = czar.withAppPeer(getMyPeerDetailPlus(cli))
+					czar.myDetail.setTenure(czar.myTenure)
 					czar.myDetailBytes, err = czar.myDetail.MarshalMsg(nil)
 					panicOn(err)
 
@@ -1978,12 +2077,109 @@ type PeerDetailPlus struct {
 	// when set, else by Det (CR-D-71).
 	AppPeerID string `zid:"4"`
 	AppURL    string `zid:"5"`
+
+	// Tenure. TenureEpoch and TenureVersion name the membership view
+	// (CzarLeaseEpoch, WithinCzarVersion) since which this member's node
+	// name has been in the roster without a break. Zero means the czar does
+	// not vouch for it. Only the czar sets these; see the tenure type.
+	TenureEpoch   int64 `zid:"6"`
+	TenureVersion int64 `zid:"7"`
+
+	// Founder marks the incarnation (PeerID) that created this membership
+	// table and has been in the roster ever since.
+	Founder bool `zid:"8"`
+}
+
+// tenure is how the membership service vouches for a member's continuity,
+// for a data plane that keeps no state of its own in Raft.
+//
+// A member can operate in a view only after a czar lease renewal that
+// followed the view's creation: the data plane fences a new view until the
+// czar lease it first saw has run out, and an operating grant never outlives
+// the czar's lease. Every renewal writes the czar's current list, tenure
+// included, to the czar key. So the list last written to the key covers
+// every view of that czar in which anything can have happened. A new czar
+// takes tenure from that list, by node name, and from nowhere else: its own
+// memory of the roster may be older.
+//
+// It follows that a node name with tenure (e, v) has been a member of every
+// view from (e, v) on in which the data plane can have made progress. If a
+// replica's store last installed a view at or after its tenure, no later
+// view can have made progress without that store, so the store is current.
+//
+// Tenure goes by node name because a restarted process (a new PeerID) that
+// comes back before its name is dropped never left: views that list the dead
+// incarnation cannot progress, and the new one inherits its store. founder
+// goes by incarnation: it lets the creator of a tablespace start it empty,
+// and a later process with a blank disk must not be able to repeat that.
+type tenure struct {
+	epoch, version int64
+	founder        bool
+}
+
+func (s *PeerDetailPlus) tenure() tenure {
+	return tenure{s.TenureEpoch, s.TenureVersion, s.Founder}
+}
+
+func (s *PeerDetailPlus) setTenure(t tenure) {
+	s.TenureEpoch, s.TenureVersion, s.Founder = t.epoch, t.version, t.founder
+}
+
+// recordedTenure is the tenure a list gives the node name of det. Founder
+// standing carries only to the same incarnation.
+func recordedTenure(record *ReliableMembershipList, det *PeerDetail) (t tenure) {
+	if record == nil || det == nil {
+		return
+	}
+	var was *PeerDetailPlus
+	if record.CzarName == det.Name {
+		was = record.CzarDet
+	} else if record.PeerNames != nil {
+		was, _ = record.PeerNames.Get2(det.Name)
+	}
+	if was == nil || was.TenureEpoch <= 0 {
+		return
+	}
+	t = was.tenure()
+	t.founder = t.founder && was.Det != nil && was.Det.PeerID == det.PeerID
+	return
+}
+
+// inheritTenure sets the tenure of everyone in list, a candidate czar's
+// roster, from record, the list last written to the czar key (nil if the key
+// has never been written). A name the record does not vouch for is left
+// without tenure, to be given a fresh one by startTenure if the candidate
+// wins.
+func inheritTenure(list, record *ReliableMembershipList) {
+	if list.CzarDet != nil {
+		list.CzarDet.setTenure(recordedTenure(record, list.CzarDet.Det))
+	}
+	for _, det := range list.PeerNames.All() {
+		det.setTenure(recordedTenure(record, det.Det))
+	}
+}
+
+// startTenure gives everyone in list who has none a tenure that begins with
+// the view (epoch, version), the first view of a newly elected czar.
+func startTenure(list *ReliableMembershipList, epoch, version int64) {
+	start := func(det *PeerDetailPlus) {
+		if det != nil && det.TenureEpoch <= 0 {
+			det.setTenure(tenure{epoch: epoch, version: version, founder: det.Founder})
+		}
+	}
+	start(list.CzarDet)
+	for _, det := range list.PeerNames.All() {
+		start(det)
+	}
 }
 
 func (s *PeerDetailPlus) Clone() (r *PeerDetailPlus) {
 	r = &PeerDetailPlus{
 		RMemberLeaseUntilTm: s.RMemberLeaseUntilTm,
 		RMemberLeaseDur:     s.RMemberLeaseDur,
+		TenureEpoch:         s.TenureEpoch,
+		TenureVersion:       s.TenureVersion,
+		Founder:             s.Founder,
 	}
 	if s.Det != nil {
 		r.Det = s.Det.Clone()

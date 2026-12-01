@@ -667,7 +667,8 @@ func (s *SyncService) takeOneFile(f *File, reqDir *RequestToSyncDir, needUpdate,
 			return // all symlinks done
 		}
 
-		if !fi.ModTime().Truncate(time.Second).Equal(f.ModTime.Truncate(time.Second)) ||
+		ignoreTimes := reqDir.SR != nil && reqDir.SR.IgnoreTimes
+		if ignoreTimes || !fi.ModTime().Truncate(time.Second).Equal(f.ModTime.Truncate(time.Second)) ||
 			fi.Size() != f.Size {
 			needUpdate.Set(f.Path, f)
 			//vv("fi.ModTime('%v') != f.ModTime '%v'; or", fi.ModTime(), f.ModTime)
@@ -826,6 +827,7 @@ func (s *SyncService) dirTakerRequestIndivFiles(
 					TakerTempDir:     tmp,
 					TopTakerDirFinal: reqDir.TopTakerDirFinal,
 					GiverDirAbs:      reqDir.GiverDir,
+					IgnoreTimes:      reqDir.SR != nil && reqDir.SR.IgnoreTimes,
 
 					GiverFileSize:     file.Size,
 					GiverModTime:      file.ModTime,

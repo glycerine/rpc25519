@@ -31,7 +31,6 @@ type simulation struct {
 	*fixture
 	t       *testing.T
 	rng     *rand.Rand
-	store   memoryStore
 	peers   []string
 	down    map[string]bool
 	blocked [2]string
@@ -150,13 +149,23 @@ func (s *simulation) reconcile(id string) {
 	if s.down[id] {
 		return
 	}
-	fetch := func(_ context.Context, other, name string, v tube.RMVersionTuple) (SnapshotReply, error) {
+	// Reports and image copies travel like any other traffic: a member that
+	// is down or cut off from this one does not answer.
+	var cut []string
+	for other := range s.nodes {
 		if s.down[other] || s.blocked == [2]string{other, id} {
-			return SnapshotReply{}, ErrUnavailable
+			cut = append(cut, other)
 		}
-		return s.nodes[other].snapshot(v), nil
 	}
-	_ = r.reconcile(context.Background(), &s.store, fetch)
+	_ = r.reconcile(context.Background(), s.net(id, cut...))
+	// The greetings that lift the view's barrier: nothing is served in a
+	// view until every member is known to have installed it.
+	v, unheard := r.unheard()
+	for _, other := range unheard {
+		if !slices.Contains(cut, other) && s.blocked != [2]string{id, other} && s.nodes[other].greet(id, v.View) {
+			r.greet(other, v.View)
+		}
+	}
 }
 
 func (s *simulation) change() {
@@ -177,10 +186,15 @@ func (s *simulation) change() {
 	fresh := fmt.Sprintf("%s-%d", name, s.serial)
 	delete(s.v.Members, old)
 	s.v.Members[fresh] = name
+	// The node never left the roster: its standing passes to the new
+	// incarnation, which holds nothing and has to be given the image.
+	s.v.Tenure[fresh] = Tenure{Epoch: s.v.Tenure[old].Epoch, Version: s.v.Tenure[old].Version}
+	delete(s.v.Tenure, old)
 	r, err := NewReplica(fresh, 0, func() time.Time { return s.now })
 	if err != nil {
 		s.t.Fatal(err)
 	}
+	r.barrier = true
 	s.nodes[fresh] = r
 	s.peers = append(s.peers, fresh)
 	s.down[old] = s.rng.Intn(2) == 0
@@ -226,8 +240,10 @@ func (s *simulation) run(steps int) {
 					s.grants = s.grants[:len(s.grants)-1]
 				}
 			}
-			s.store.fail = s.rng.Intn(6) == 0
-			s.reconcile(id)
+			// One attempt in six does not happen at all.
+			if s.rng.Intn(6) != 0 {
+				s.reconcile(id)
+			}
 		}
 		i := s.rng.Intn(len(s.users))
 		if s.users[i] == nil {
@@ -243,12 +259,11 @@ func (s *simulation) run(steps int) {
 			s.deliver(true)
 		}
 	}
-	s.t.Logf("before healing: %d completed calls, %d activated views, %d delayed packets", len(s.ops), s.store.version, len(s.wire))
+	s.t.Logf("before healing: %d completed calls, %d views announced, %d delayed packets", len(s.ops), len(s.views), len(s.wire))
 	// End the fault suffix and exercise an actual completion deadline.
 	s.now = s.now.Add(time.Second)
 	s.blocked = [2]string{}
 	s.down = map[string]bool{}
-	s.store.fail = false
 	for _, id := range s.peers {
 		s.nodes[id].Observe(s.v)
 	}
@@ -384,9 +399,10 @@ func runSeed(t *testing.T, seed int64, steps int) {
 	// All initial grants share the simulator's maximum lease duration.
 	f.v.View.CzarLeaseUntilTm = f.now.Add(15 * time.Millisecond)
 	for _, r := range f.nodes {
+		r.barrier = true // as a Service sets it
 		r.granted.Until = f.v.View.CzarLeaseUntilTm
 	}
-	s := &simulation{fixture: f, t: t, rng: rand.New(rand.NewSource(seed)), store: memoryStore{Checkpoint{Roster: f.v}, 1, false}, peers: slices.Clone(ids), down: map[string]bool{}, views: []Roster{f.v}}
+	s := &simulation{fixture: f, t: t, rng: rand.New(rand.NewSource(seed)), peers: slices.Clone(ids), down: map[string]bool{}, views: []Roster{f.v}}
 	s.run(steps)
 	for _, key := range []string{"0", "1"} {
 		var history []porc.Operation

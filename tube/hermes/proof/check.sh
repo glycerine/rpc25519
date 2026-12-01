@@ -67,4 +67,5 @@ if timeout 30m java -Xmx2g -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 \
     echo "TLC accepted an old-view certificate" >&2
     exit 1
 fi
-grep -F 'Error: Invariant Linear is violated' stale.log
+# Either invariant catches it; ValidAgree is the first to notice.
+grep -E 'Error: Invariant (Linear|ValidAgree) is violated' stale.log

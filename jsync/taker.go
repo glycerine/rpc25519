@@ -958,7 +958,7 @@ takerForSelectLoop:
 					fi, err := os.Stat(localPathToRead)
 					panicOn(err)
 					sz, mod, mode := fi.Size(), fi.ModTime(), uint32(fi.Mode())
-					if syncReq.GiverFileSize == sz && syncReq.GiverModTime.Equal(mod) {
+					if !syncReq.IgnoreTimes && syncReq.GiverFileSize == sz && syncReq.GiverModTime.Equal(mod) {
 						//vv("size + modtime match. nothing to do, tell Giver.")
 
 						s.contentsMatch(syncReq, ckt, frag, mode,

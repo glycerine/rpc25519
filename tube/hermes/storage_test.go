@@ -80,7 +80,7 @@ func TestYogaDBCrashRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.Observe(source)
-		if err := r.install(Checkpoint{source, r.snapshot(f.v.View).Keys}); err != nil {
+		if err := r.install(Checkpoint{source, accepted(r)}); err != nil {
 			t.Fatal("second view", r.storeErr)
 		}
 		r.Renew(tube.OperatingLeaseRenewal{Vers: source.View, Until: source.View.CzarLeaseUntilTm})
@@ -112,23 +112,34 @@ func TestYogaDBCrashRestart(t *testing.T) {
 	if err := duplicate.openStore(path, "cluster", "table", false); err == nil {
 		t.Fatal("two replicas acquired the same database")
 	}
-	next := Roster{View: source.View, Members: map[string]string{"fresh": "member"}}
+	// The node restarts as a new incarnation on the store it left. Its
+	// node never dropped out of the roster, so the membership service
+	// still vouches for it, and that store is current.
+	next := Roster{View: source.View, Members: map[string]string{"fresh": "member"}, Tenure: map[string]Tenure{"fresh": {Epoch: 1}}}
 	next.View.WithinCzarVersion++
 	r.Observe(next)
-	store := &memoryStore{cp: Checkpoint{Roster: source}, version: 2}
-	unreachable := func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error) {
-		t.Fatal("contacted a dead member despite owning its sealed database")
-		return SnapshotReply{}, ErrUnavailable
+	alone := recovery{
+		ask: func(context.Context, string, string, tube.RMVersionTuple, []string) (Report, error) {
+			t.Fatal("asked another member although it is the only one in the view")
+			return Report{}, ErrUnavailable
+		},
+		pull: func(context.Context, string, string, tube.RMVersionTuple) (map[string]*KeyState, error) {
+			t.Fatal("copied the image although it holds the current store")
+			return nil, ErrUnavailable
+		},
 	}
-	if err := r.reconcile(t.Context(), store, unreachable); err != nil || store.version != 2 {
-		t.Fatal("published before the fencing deadline", err)
+	if err := r.reconcile(t.Context(), alone); err != nil || r.data != nil {
+		t.Fatal("installed before the fencing deadline", err)
 	}
 	if _, done, err := r.Try(add); done || !errors.Is(err, ErrUnavailable) {
 		t.Fatal("served from disk before activation", err)
 	}
 	f.now = next.View.CzarLeaseUntilTm
-	if err := r.reconcile(t.Context(), store, unreachable); err != nil || store.version != 3 {
+	if err := r.reconcile(t.Context(), alone); err != nil || r.data == nil {
 		t.Fatal("recovery failed", err)
+	}
+	if got := r.disk.lastInstall; got.written != 0 || got.removed != 0 {
+		t.Fatalf("resuming from its own store wrote %d keys and removed %d", got.written, got.removed)
 	}
 	g := next.View
 	g.CzarLeaseUntilTm = f.now.Add(time.Minute)
@@ -230,22 +241,31 @@ func TestYogaDBFailedAcceptance(t *testing.T) {
 	}
 }
 
-func TestYogaDBUninstalledWitness(t *testing.T) {
+// A store that was opened and never installed a view holds nothing, and its
+// replica says so, whoever opened it before. It cannot seed a view: only the
+// founder starts a tablespace empty.
+func TestYogaDBStoreThatNeverInstalledHoldsNothing(t *testing.T) {
 	dir := t.TempDir()
 	f := newFixture(t, "old")
 	old := diskReplica(t, dir, "old", &f.now)
-	old.stop() // Tube published a manifest, but this member never installed it.
+	old.stop() // this incarnation opened the store and never installed a view
 	fresh := diskReplica(t, dir, "fresh", &f.now)
-	next := Roster{View: f.v.View, Members: map[string]string{"fresh": "member"}}
+	next := Roster{View: f.v.View, Members: map[string]string{"fresh": "member"}, Tenure: map[string]Tenure{"fresh": {Epoch: 1}}}
 	next.View.WithinCzarVersion++
 	fresh.Observe(next)
-	if snap := fresh.diskWitness(f.v); !snap.Available || !snap.Uninstalled {
-		t.Fatal("lost the pre-install witness", snap)
+	if rep, ok := fresh.report("fresh", ReportRequest{View: next.View}); !ok || rep.Held || rep.Installed || len(rep.Pending) != 0 {
+		t.Fatalf("a store that never installed a view reports %+v", rep)
 	}
-	foreign := copyRoster(f.v)
-	foreign.Members = map[string]string{"remote": "member"}
-	if snap := fresh.diskWitness(foreign); snap.Available {
-		t.Fatal("unrelated disk vouched for the source")
+	f.now = next.View.CzarLeaseUntilTm
+	if err := fresh.reconcile(t.Context(), recovery{}); !errors.Is(err, errNoCurrentReplica) || fresh.data != nil {
+		t.Fatal("an empty store opened a tablespace without its founder", err)
+	}
+	// It answers only for the view it has observed, and only to a member.
+	if _, ok := fresh.report("fresh", ReportRequest{View: f.v.View}); ok {
+		t.Fatal("reported for a view it has moved past")
+	}
+	if _, ok := fresh.report("stranger", ReportRequest{View: next.View}); ok {
+		t.Fatal("reported to a node that is not a member")
 	}
 }
 
@@ -275,11 +295,19 @@ func TestYogaDBReplaceHistory(t *testing.T) {
 	if c == nil || c.state.Revision != 2 || c.state.ID != 4 || !c.state.Value.Equal(&Value{Key: "k", Value: []byte("winner"), Hlc: 4}) {
 		t.Fatal("reopen restored a superseded history", c)
 	}
-	next := Roster{View: f.v.View, Members: map[string]string{"fresh": "replacement"}}
+	// A store by itself opens nothing: the membership service has to vouch
+	// for the node that presents it. Here it does not (the node was out of
+	// the roster), so the view stays closed and the store is left alone.
+	next := Roster{View: f.v.View, Members: map[string]string{"fresh": "replacement"}, Tenure: map[string]Tenure{}}
 	next.View.WithinCzarVersion++
+	next.Tenure["fresh"] = Tenure{Epoch: 1, Version: next.View.WithinCzarVersion}
 	fresh.Observe(next)
-	if err := fresh.reconcile(t.Context(), &memoryStore{}, nil); err == nil || fresh.storeErr == nil {
-		t.Fatal("empty Tube store overwrote an installed disk")
+	f.now = next.View.CzarLeaseUntilTm
+	if err := fresh.reconcile(t.Context(), recovery{}); !errors.Is(err, errNoCurrentReplica) || fresh.data != nil || fresh.storeErr != nil {
+		t.Fatal("a store whose node is not vouched for opened a view", err, fresh.storeErr)
+	}
+	if c := fresh.cells["k"]; c == nil || c.state.Revision != 2 {
+		t.Fatal("a refused view change disturbed the store", c)
 	}
 }
 
@@ -304,8 +332,9 @@ func TestBoundedStateAndExpiredAttempt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cp := r.acceptedSnapshot()
-		s, err := cp.MarshalMsg(nil)
+		// What a copy of the image carries for this key.
+		page := ImagePage{Rows: []ImageRow{{Key: key, State: c.state.clone()}}}
+		s, err := page.MarshalMsg(nil)
 		if err != nil {
 			t.Fatal(err)
 		}

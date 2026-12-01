@@ -49,7 +49,13 @@ echo 'CHECK_DEADLOCK FALSE' >> Drain.cfg
 sed 's/RequireExcluded = FALSE/RequireExcluded = TRUE/' Partition.cfg > OldRoster.cfg
 sed 's/DiscardWitness = FALSE/DiscardWitness = TRUE/' Partition.cfg > DropPending.cfg
 sed 's/EarlyGrant = FALSE/EarlyGrant = TRUE/' Ownership.cfg > DualOwners.cfg
+sed 's/TrustStale = FALSE/TrustStale = TRUE/' Recovery.cfg > Stale.cfg
+sed 's/DropReport = FALSE/DropReport = TRUE/' Recovery.cfg > Unreported.cfg
+sed 's/NoBarrier = FALSE/NoBarrier = TRUE/' Recovery.cfg > Unbarred.cfg
 mutant DualOwners Ownership 'Invariant (Exclusive|OwnerCurrent) is violated'
+mutant Stale Recovery 'Invariant AckedSurvive is violated'
+mutant Unreported Recovery 'Invariant Agreement is violated'
+mutant Unbarred Recovery 'Invariant ReadsSurvive is violated'
 mutant OldRoster Partition 'Temporal propert(y|ies).*violated'
 mutant DropPending Partition 'Invariant AppliedSurvives is violated'
 mutant Early Data 'Invariant Snapshot is violated'

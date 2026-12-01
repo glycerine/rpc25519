@@ -51,9 +51,14 @@ func TestYogaDBServiceRestart(t *testing.T) {
 		read := Request{Kind: Read, ID: 2, Key: "counter"}
 		before := do(old, read).Before
 		stop() // every previous Hermes member is now gone
+		// The node restarts as a new incarnation on the store it left. The
+		// membership service vouches for the node, by name, so the store is
+		// taken to be current. (Under another node's name it would not be:
+		// nothing would vouch for that node, and the view would stay closed.)
 		t.Setenv("HERMES_DATA_DIR", path)
 		cfg.DataDir = filepath.Join(base, "second-member")
-		fresh, stopFresh := startMemberWithConfig(t, cfg, "fresh")
+		time.Sleep(time.Second) // the simulated host frees its name
+		fresh, stopFresh := startMemberWithConfig(t, cfg, "old")
 		defer stopFresh()
 		waitInstalled(t, fresh, 1)
 		if got := do(fresh, request); got.Before != nil {
@@ -228,8 +233,8 @@ func TestRAMOnlyTotalLossStaysClosed(t *testing.T) {
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		if err := b.replica.reconcile(t.Context(), b.store, b.transport.Snapshot); err == nil {
-			t.Fatal("handoff reported success with no donor")
+		if err := b.activationErr(); !errors.Is(err, errNoCurrentReplica) {
+			t.Fatalf("a member that holds nothing, with nobody to give it the image, reports: %v", err)
 		}
 	})
 }

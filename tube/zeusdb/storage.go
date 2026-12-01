@@ -35,6 +35,10 @@ type replicaStore struct {
 	db    *yogadb.FlexDB
 	lock  io.Closer
 	view  diskView
+	// path is the database directory; noDisk says there is none, and the
+	// database lives in a filesystem in memory.
+	path   string
+	noDisk bool
 	// Counters for tests and diagnostics. Each committed write transaction
 	// is at least one synchronous flush of the YogaDB log.
 	syncs       int
@@ -56,6 +60,9 @@ type installStats struct{ kept, written, removed int }
 
 // update runs one write transaction and counts it when it commits.
 func (d *replicaStore) update(fn func(tx *yogadb.WriteTx) error) error {
+	if d.db == nil {
+		return errors.New("ZeusDB store is closed for a directory copy")
+	}
 	start := time.Now()
 	err := d.db.Update(fn)
 	if err == nil {
@@ -124,8 +131,59 @@ func separateDataDir(path, tubePath string) (string, error) {
 	return dir, nil
 }
 
+func storeConfig(noDisk bool) *yogadb.Config {
+	return &yogadb.Config{NoDisk: noDisk, DisableBackgroundFlush: noDisk, AutoVacuumPct: 0.2}
+}
+
+// onDisk reports whether the store is a directory that can be copied.
+func (d *replicaStore) onDisk() bool { return !d.noDisk }
+
+// suspend closes the database and keeps the lock, so that the directory is
+// a complete and still image that nobody else opens. resume opens it again.
+func (d *replicaStore) suspend() {
+	if d.db != nil {
+		d.db.Close()
+		d.db = nil
+	}
+}
+
+func (d *replicaStore) resume() error {
+	if d.db != nil {
+		return nil
+	}
+	db, err := yogadb.OpenFlexDB(d.path, storeConfig(d.noDisk))
+	if err != nil {
+		return err
+	}
+	db.AllowReads()
+	d.db = db
+	return nil
+}
+
+// detach closes the database and gives up the lock, so that the directory
+// can be replaced. The store is opened afresh afterwards (reopenStore).
+func (d *replicaStore) detach() {
+	d.suspend()
+	if d.lock != nil {
+		d.lock.Close()
+		d.lock = nil
+	}
+}
+
 func openStore(id, path, cluster, tablespace string, noDisk bool) (store *replicaStore, err error) {
-	d := &replicaStore{view: diskView{Cluster: cluster, Tablespace: tablespace}}
+	return openStoreAs(id, path, cluster, tablespace, noDisk, false)
+}
+
+// reopenStore opens, for the incarnation that already had it open, a store
+// directory that may have been replaced by a copy of another member's. Such
+// a copy can list this incarnation in the roster of the view it holds: its
+// giver installed a view that this incarnation is a member of.
+func reopenStore(id, path, cluster, tablespace string) (*replicaStore, error) {
+	return openStoreAs(id, path, cluster, tablespace, false, true)
+}
+
+func openStoreAs(id, path, cluster, tablespace string, noDisk, reopen bool) (store *replicaStore, err error) {
+	d := &replicaStore{view: diskView{Cluster: cluster, Tablespace: tablespace}, path: path, noDisk: noDisk}
 	if !noDisk {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			return nil, err
@@ -153,7 +211,7 @@ func openStore(id, path, cluster, tablespace string, noDisk bool) (store *replic
 			d.close()
 		}
 	}()
-	d.db, err = yogadb.OpenFlexDB(path, &yogadb.Config{NoDisk: noDisk, DisableBackgroundFlush: noDisk, AutoVacuumPct: 0.2})
+	d.db, err = yogadb.OpenFlexDB(path, storeConfig(noDisk))
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +227,7 @@ func openStore(id, path, cluster, tablespace string, noDisk bool) (store *replic
 		if d.view.Cluster != cluster || d.view.Tablespace != tablespace || d.view.Owner != "" && d.view.Roster.Members[d.view.Owner] == "" {
 			return nil, errors.New("invalid ZeusDB database identity")
 		}
-		if d.view.Roster.Members[id] != "" || slices.Contains(d.view.Joined, id) {
+		if !reopen && (d.view.Roster.Members[id] != "" || slices.Contains(d.view.Joined, id)) {
 			return nil, errors.New("ZeusDB restart needs a new Tube incarnation")
 		}
 	} else if d.db.Len() != 0 {
@@ -185,9 +243,11 @@ func openStore(id, path, cluster, tablespace string, noDisk bool) (store *replic
 		}
 		d.clock = tube.HLC(binary.BigEndian.Uint64(raw))
 	}
-	d.view.Joined = append(d.view.Joined, id)
-	if err = d.update(func(tx *yogadb.WriteTx) error { return putEncoded(tx, "view", d.view) }); err != nil {
-		return nil, err
+	if !slices.Contains(d.view.Joined, id) {
+		d.view.Joined = append(d.view.Joined, id)
+		if err = d.update(func(tx *yogadb.WriteTx) error { return putEncoded(tx, "view", d.view) }); err != nil {
+			return nil, err
+		}
 	}
 	return d, nil
 }
@@ -206,12 +266,7 @@ func putEncoded(tx *yogadb.WriteTx, k string, x any) error {
 	return err
 }
 func (d *replicaStore) close() {
-	if d.db != nil {
-		d.db.Close()
-	}
-	if d.lock != nil {
-		d.lock.Close()
-	}
+	d.detach()
 }
 func slotKey(o string, j uint64) string {
 	return "j" + o + string(binary.BigEndian.AppendUint64(nil, j))
@@ -389,19 +444,20 @@ func (d *replicaStore) validate(origin string, lo, hi uint64) error {
 	})
 }
 
+// Snapshot is the sealed image of the view a store last installed.
 type Snapshot struct {
-	Available, Uninstalled bool
-	Keys                   map[string]*Value
-	Seen                   map[string]uint64
-	Pending                []Slot
-	Clock                  tube.HLC
+	Keys    map[string]*Value // every record; nil in a report
+	Seen    map[string]uint64 // last accepted sequence of each origin
+	Pending []Slot            // accepted slots not yet validated here
+	Clock   tube.HLC
 }
 
-// snapshot reads the sealed disk. A full snapshot carries every record and
-// can serve as the recovery baseline. A report carries only what recoverCut
-// takes from every other witness: per-origin prefixes, pending slots, clock.
+// snapshot reads the sealed disk. A report (not full) is what recovery asks
+// of every member: per-origin prefixes, pending slots, clock. A full
+// snapshot adds every record, for a process that has to rebuild its
+// in-memory image from a store it did not write itself.
 func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
-	snap := Snapshot{Clock: d.clock, Available: true, Seen: map[string]uint64{}}
+	snap := Snapshot{Clock: d.clock, Seen: map[string]uint64{}}
 	if full {
 		snap.Keys = map[string]*Value{}
 	}
@@ -467,11 +523,64 @@ func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
 	return snap, err
 }
 
+// advance installs the next view on top of the image this store already
+// holds, as member id of roster, in one transaction: the slots that recovery
+// adds to this store, then the new header. It reads and writes only those
+// slots and the previous view's journal and watermarks, which go; the record
+// rows it does not name are not touched, however many there are.
+func (d *replicaStore) advance(id string, roster Roster, clock tube.HLC, slots []Slot) error {
+	v := diskView{Cluster: d.view.Cluster, Tablespace: d.view.Tablespace, Owner: id, Roster: roster}
+	clock = max(clock, d.clock)
+	var stats installStats
+	err := d.update(func(tx *yogadb.WriteTx) error {
+		stats = installStats{}
+		var stale []string
+		collect := func(row string, _ []byte, _ uint64, _ yogadb.HLC) bool {
+			stale = append(stale, row)
+			return true
+		}
+		tx.AscendRange("j", "k", collect)
+		tx.AscendRange("p", "q", collect)
+		for _, row := range stale {
+			if err := tx.Delete(row); err != nil {
+				return err
+			}
+		}
+		for _, s := range slots {
+			for _, c := range s.Patch {
+				if c.Value == nil {
+					if err := tx.Delete("k" + c.Key); err != nil {
+						return err
+					}
+					stats.removed++
+				} else if err := putValue(tx, c.Key, c.Value); err != nil {
+					return err
+				} else {
+					stats.written++
+				}
+			}
+			clock = max(clock, s.Clock)
+		}
+		if err := putClock(tx, clock); err != nil {
+			return err
+		}
+		return putEncoded(tx, "view", v)
+	})
+	if err == nil {
+		d.clock = clock
+		d.view = v
+		d.lastInstall = stats
+		d.retired = d.retired[:0] // their rows went with the journal
+	}
+	return err
+}
+
 // install makes the store hold exactly the checkpoint, as member id of its
-// roster, in one transaction. The store already holds the image of the view
-// being replaced, so only the difference is written: a record that is already
-// on disk with the same version, type and bytes is left alone. The previous
-// view's journal and watermarks go.
+// roster, in one transaction. It is for a store that cannot be advanced: a
+// new member's, or one that was out of the roster while others carried on.
+// A record that is already on disk with the same version, type and bytes is
+// left alone, so only the difference is written. The previous view's journal
+// and watermarks go.
 func (d *replicaStore) install(id string, cp Checkpoint) error {
 	v := diskView{Cluster: d.view.Cluster, Tablespace: d.view.Tablespace, Owner: id, Roster: cp.Roster}
 	var stats installStats

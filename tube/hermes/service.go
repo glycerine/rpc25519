@@ -4,25 +4,43 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/glycerine/rpc25519/tube"
 	"github.com/glycerine/rpc25519/tube/dbclient"
+	"github.com/glycerine/rpc25519/tube/storesync"
 )
+
+// errorBox lets an atomic.Value hold a nil error.
+type errorBox struct{ err error }
+
+// activationErr is why the last attempt to install the observed view did
+// not finish, or nil.
+func (s *Service) activationErr() error {
+	if box, ok := s.activation.Load().(errorBox); ok {
+		return box.err
+	}
+	return nil
+}
 
 // Service runs on one membership incarnation. Each restart needs a fresh
 // RMember. Attach after starting membership and before draining its upcalls.
 type Service struct {
 	replica   *Replica
 	member    *tube.RMember
-	store     ManifestStore
 	transport *circuitPeer
 	period    time.Duration
-	outMu     sync.Mutex
-	sender    context.Context
-	started   bool
-	out       map[string]*peerQueue
-	writers   sync.WaitGroup
+	// gate admits jsync circuits from the one member this replica has asked
+	// for its store directory (dirsync.go).
+	gate storesync.Gate
+	// activation holds the outcome of the last view-change attempt.
+	activation atomic.Value // errorBox
+	outMu      sync.Mutex
+	sender     context.Context
+	started    bool
+	out        map[string]*peerQueue
+	writers    sync.WaitGroup
 }
 
 // A second data-plane instance under the same live Tube incarnation could
@@ -32,9 +50,9 @@ var attachedMembers sync.Map // *tube.RMember -> struct{}
 // ConfigHermes configures the Hermes data plane of one replica. Everything
 // about Tube membership, networking and clocks comes from the RMember.
 type ConfigHermes struct {
-	// Retry is how often the replica replays stalled invalidations, rereads
-	// the activation record while a handoff is due, and forwards a waiting
-	// client call to other members. It must be positive.
+	// Retry is how often the replica replays stalled invalidations, retries
+	// a view change that is due, and forwards a waiting client call to other
+	// members. It must be positive.
 	Retry time.Duration
 
 	// RAM_only keeps the data plane in memory. No YogaDB store is opened, so
@@ -42,11 +60,12 @@ type ConfigHermes struct {
 	// process that stops takes its copy with it. Durability then rests on
 	// replication alone, as in the published Hermes evaluation: an update is
 	// in every member's memory before it is acknowledged to a client, and a
-	// view change takes its checkpoint from a surviving member. Data is lost
-	// if every member of a view stops before the next view is activated, and
-	// the tablespace then stays closed (a new member waits for a donor that
-	// cannot answer) until its activation table in Tube is removed.
-	// It is meant for comparing throughput against memory-only systems.
+	// view change takes its image from a surviving member. Data is lost if
+	// every member of a view stops before the next view is installed, and
+	// the tablespace then stays closed: a restarted process holds nothing,
+	// and the membership service vouches for no empty replica but the
+	// founder. It is meant for comparing throughput against memory-only
+	// systems.
 	RAM_only bool
 }
 
@@ -74,8 +93,14 @@ func Attach(ctx context.Context, m *tube.RMember, cfg ConfigHermes) (*Service, e
 	if _, exists := attachedMembers.LoadOrStore(m, struct{}{}); exists {
 		return nil, errors.New("a Hermes replica already owns this Tube incarnation")
 	}
+	// Nothing is served in a view until every member has installed it.
+	r.barrier = true
 	if !cfg.RAM_only {
 		path, err := dataPath(m)
+		if err == nil && !m.Cfg.NoDisk {
+			// An earlier process may have stopped while taking a directory.
+			err = storesync.Clean(path)
+		}
 		if err == nil {
 			err = r.openStore(path, m.Cfg.ClusterID, m.TableSpace, m.Cfg.NoDisk)
 		}
@@ -84,8 +109,15 @@ func Attach(ctx context.Context, m *tube.RMember, cfg ConfigHermes) (*Service, e
 			return nil, err
 		}
 	}
-	s := &Service{replica: r, member: m, store: newTubeStore(m), period: cfg.Retry}
+	s := &Service{replica: r, member: m, period: cfg.Retry}
 	tr, err := startCircuitPeer(s)
+	if err == nil && r.disk != nil && r.disk.onDisk() {
+		// The taking side of directory sync. The gate admits only the
+		// member this replica has asked for its directory.
+		if err = storesync.Listen(m.TubeClient().Srv, syncServicePrefix+r.id, &s.gate); err != nil {
+			tr.close()
+		}
+	}
 	if err != nil {
 		r.stop()
 		attachedMembers.Delete(m)
@@ -148,10 +180,27 @@ func (s *Service) Run(ctx context.Context) error {
 		}()
 	}
 	loop(func(ctx context.Context) { s.emit(s.replica.Tick()) })
+	net := recovery{ask: s.transport.report, pull: s.transport.image}
+	if d := s.replica.disk; d != nil && d.onDisk() {
+		net.sync = s.transport.syncDir
+		net.expect = func(id string) {
+			if id != "" {
+				id = syncServicePrefix + id
+			}
+			s.gate.Expect(id)
+		}
+	}
 	loop(func(ctx context.Context) {
-		// Per transport call deadlines let a dead donor yield to the next
-		// member. Tube operations also receive the worker cancellation.
-		_ = s.replica.reconcile(ctx, s.store, s.transport.Snapshot)
+		// A view change, if one is due, and then the greetings that lift
+		// the view's barrier. Per call deadlines let a member that does not
+		// answer yield to the next.
+		s.activation.Store(errorBox{s.replica.reconcile(ctx, net)})
+		v, ids := s.replica.unheard()
+		for _, id := range ids {
+			if s.transport.hello(ctx, id, v.Routes[id], v.View) {
+				s.replica.greet(id, v.View)
+			}
+		}
 	})
 	for {
 		select {
@@ -171,6 +220,7 @@ func (s *Service) Run(ctx context.Context) error {
 				continue
 			}
 			s.replica.Observe(v)
+			s.transport.retireAbsent(v.Members)
 		}
 	}
 }

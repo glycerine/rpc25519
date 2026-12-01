@@ -74,6 +74,10 @@ func (s *Service) scan(query dbclient.Scan) (dbclient.Reply, error) {
 	if !s.leased() {
 		return dbclient.Reply{}, ErrUnavailable
 	}
+	if !s.m.ready() {
+		// Behind the view's barrier nothing is answered; see machine.barrier.
+		return dbclient.Reply{}, dbclient.ErrScanPending
+	}
 	// A tentative deletion is absent from keys but still has an invalidation stamp.
 	for key := range s.m.stamp {
 		if query.Matches(key) && !s.m.readable([]string{key}) {

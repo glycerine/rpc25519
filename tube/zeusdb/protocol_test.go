@@ -17,12 +17,46 @@ import (
 func word(s string) *Value { return &Value{Val: []byte(s), Vtyp: 7} }
 func txPut(k, v string) Op { return Op{Put, k, word(v)} }
 func txGet(k string) Op    { return Op{Kind: Get, Key: k} }
+
+// testRoster is view (1, 1) of ids, each named after its id and each with
+// tenure since the first view, as members of a long-standing roster have.
 func testRoster(ids ...string) Roster {
-	v := Roster{View: tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 1}, Members: map[string]string{}}
+	v := Roster{View: tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 1}, Members: map[string]string{}, Tenure: map[string]Tenure{}}
 	for _, id := range ids {
 		v.Members[id] = id
+		v.Tenure[id] = Tenure{Epoch: 1}
 	}
 	return v
+}
+
+// laterRoster is a view after testRoster with the same standing.
+func laterRoster(ids ...string) Roster {
+	v := testRoster(ids...)
+	v.View.WithinCzarVersion++
+	return v
+}
+
+// heldReport is the report of a store that last installed header.
+func heldReport(header Roster, snap Snapshot) Report {
+	return Report{Held: true, Header: header.View, Seen: snap.Seen, Pending: snap.Pending, Clock: snap.Clock}
+}
+
+// replay applies slots to a copy of keys.
+func replay(keys map[string]*Value, slots []Slot) map[string]*Value {
+	out := maps.Clone(keys)
+	if out == nil {
+		out = map[string]*Value{}
+	}
+	for _, s := range slots {
+		for _, c := range s.Patch {
+			if c.Value == nil {
+				delete(out, c.Key)
+			} else {
+				out[c.Key] = c.Value
+			}
+		}
+	}
+	return out
 }
 func cluster(ids ...string) []*machine {
 	cp := Checkpoint{Roster: testRoster(ids...)}
@@ -194,12 +228,20 @@ func TestCrashDisk(t *testing.T) {
 	if err != nil || snap.Seen["a"] != 1 || len(snap.Pending) != 1 {
 		t.Fatal(snap, err)
 	}
-	keys, err := recoverCut(nil, []Snapshot{{Available: true, Uninstalled: true}, snap})
-	if err != nil || snap.Clock != 123 {
-		t.Fatal(snap.Clock, err)
+	// The slot was accepted and never acknowledged. A view change keeps
+	// it: the store that holds it is current, so the image takes its prefix.
+	header := testRoster("a", "b")
+	next := laterRoster("fresh")
+	plan, err := planView(next, map[string]Report{"fresh": heldReport(header, snap)})
+	if err != nil || snap.Clock != 123 || plan.Cut["a"] != 1 || plan.Clock != 123 {
+		t.Fatal(snap.Clock, plan, err)
+	}
+	slots, ok := plan.missing(true, header.View, snap.Seen)
+	if !ok || len(slots) != 0 {
+		t.Fatalf("the store that holds the whole cut has to replay %d slots, ok=%t", len(slots), ok)
 	}
 	for _, key := range []string{"x", "y"} {
-		requireRecord(t, keys[key], key, []byte("both"), 7, 123)
+		requireRecord(t, snap.Keys[key], key, []byte("both"), 7, 123)
 	}
 	if err := d.validate("a", 0, 1); err != nil {
 		t.Fatal(err)
@@ -218,17 +260,26 @@ func TestCrashDisk(t *testing.T) {
 func TestUnionOfSurvivorPrefixes(t *testing.T) {
 	mk := func(o, k string) Snapshot {
 		v := word(o)
-		return Snapshot{Available: true, Keys: map[string]*Value{k: v}, Seen: map[string]uint64{o: 1}, Pending: []Slot{{Origin: o, Seq: 1, Patch: []Change{{k, v}}}}}
+		return Snapshot{Keys: map[string]*Value{k: v}, Seen: map[string]uint64{o: 1}, Pending: []Slot{{Origin: o, Seq: 1, Patch: []Change{{k, v}}}}}
 	}
+	// Each survivor accepted a slot of its own that the other never saw.
+	old, next := testRoster("a", "b"), laterRoster("a", "b")
 	a, b := mk("a", "x"), mk("b", "y")
-	for _, order := range [][]Snapshot{{a, b}, {b, a}} {
-		got, err := recoverCut(nil, order)
-		if err != nil || !maps.EqualFunc(got, map[string]*Value{"x": word("a"), "y": word("b")}, matchesPayload) {
-			t.Fatal(got, err)
+	plan, err := planView(next, map[string]Report{"a": heldReport(old, a), "b": heldReport(old, b)})
+	if err != nil || plan.Cut["a"] != 1 || plan.Cut["b"] != 1 || len(plan.Tail) != 2 {
+		t.Fatal(plan, err)
+	}
+	for id, snap := range map[string]Snapshot{"a": a, "b": b} {
+		slots, ok := plan.missing(true, old.View, snap.Seen)
+		if !ok || len(slots) != 1 || slots[0].Origin == id {
+			t.Fatalf("%s must replay exactly the other survivor's slot, got %+v ok=%t", id, slots, ok)
+		}
+		if got := replay(snap.Keys, slots); !maps.EqualFunc(got, map[string]*Value{"x": word("a"), "y": word("b")}, matchesPayload) {
+			t.Fatalf("%s arrives at %v", id, got)
 		}
 	}
 	b.Pending = nil
-	if _, err := recoverCut(nil, []Snapshot{a, b}); err == nil {
+	if _, err := planView(next, map[string]Report{"a": heldReport(old, a), "b": heldReport(old, b)}); err == nil {
 		t.Fatal("missing tail accepted")
 	}
 }

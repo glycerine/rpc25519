@@ -107,5 +107,13 @@ Spec == Init /\ [][Next]_vars /\ Fair
 Linear == /\ ok /\ Cardinality(Ids(history))=Len(history)
           /\ \A x \in Ids(history) : status[x] /= "idle"
           /\ \A n \in Nodes : Open(n) /\ n \in valid => tip[n].log=history
+\* What a view change without a manifest relies on. Members that have a key
+\* validated in the same view hold it in the same state, sealed or not: a
+\* write is validated only once every member has accepted it. So a member
+\* differs from the donor of a view change only on what one of the two has
+\* not seen validated, and those are the only states it has to be sent.
+ValidAgree == \A m, n \in Nodes :
+    (m \in valid /\ n \in valid /\ m \in installed \cup stopped /\ n \in installed \cup stopped
+       /\ tip[m].view = tip[n].view) => tip[m].log = tip[n].log
 Live == \A x \in Clients : (status[x]="called") ~> (status[x]="done")
 =============================================================================

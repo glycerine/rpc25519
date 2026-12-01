@@ -437,6 +437,16 @@ type RequestToSyncPath struct {
 	UpdateProgress chan *ProgressUpdate `msg:"-"`
 
 	DryRun bool `zid:"36"`
+
+	// IgnoreTimes turns off the quick check. By default a file whose size
+	// and modification time are the same on both sides is taken to be
+	// unchanged and its contents are not compared, as rsync does. That is
+	// wrong for files that are rewritten in place without changing size,
+	// such as the files of a database: two of them can differ and still
+	// agree in size and, to the second, in time. With IgnoreTimes the
+	// contents of every file are compared, and still only the chunks that
+	// differ are sent. (rsync calls this --ignore-times.)
+	IgnoreTimes bool `zid:"41"`
 }
 
 type ProgressUpdate struct {

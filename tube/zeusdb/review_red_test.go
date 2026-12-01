@@ -11,14 +11,16 @@ package zeusdb
 // Z5 needs real Tube membership and is in review_red_synctest_test.go.
 
 import (
-	"context"
-	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"math"
+	"os"
 	"slices"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/glycerine/rpc25519/tube"
 )
@@ -269,127 +271,13 @@ func TestReviewZ4_ReservedSlotWaitsForRepairTick(t *testing.T) {
 	}
 }
 
-// reviewStore is a manifest that records what reconcile publishes.
-type reviewStore struct {
-	cp        Checkpoint
-	revision  int64
-	published *Checkpoint
-}
-
-func (m *reviewStore) Load(context.Context) (Checkpoint, int64, error) {
-	return m.cp, m.revision, nil
-}
-func (m *reviewStore) Publish(_ context.Context, revision int64, cp Checkpoint) error {
-	if revision != m.revision {
-		return errors.New("stale manifest revision")
-	}
-	m.published = &cp
-	m.cp, m.revision = cp, revision+1
-	return nil
-}
-
-// reviewService builds a Service around a real in-memory store and a manifest
-// fake, with a goroutine standing in for Run's event loop.
-func reviewService(t *testing.T, id string, store *reviewStore, observed Roster, fetch snapshotFunc) *Service {
-	t.Helper()
-	disk, err := openStore(id, "zeusdb-review", "cluster", "table", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &Service{id: id, member: &tube.RMember{}, disk: disk, store: store, fetch: fetch,
-		transport: &circuitPeer{links: map[string]*peerLink{}},
-		events:    make(chan func()), done: make(chan struct{}), observed: &observed}
-	stop := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case f := <-s.events:
-				f()
-			case <-stop:
-				return
-			}
-		}
-	}()
-	t.Cleanup(func() { close(stop); disk.close() })
-	return s
-}
-
-// Z7. recoverCut takes records from the first witness only. A member that is
-// retained across the view change has its own sealed disk as that witness, so
-// its peers are asked for a report (prefixes and pending slots), not for their
-// whole database. A member with no local witness asks exactly one peer for
-// the full image.
-func TestReviewZ7_OnlyTheBaselineWitnessShipsRecords(t *testing.T) {
-	past := time.Now().Add(-time.Hour) // the fence has long passed
-	source := testRoster("a", "b", "c")
-	source.View.CzarLeaseUntilTm = past
-	record := func(k, v string) *Value { return &Value{Key: k, Val: []byte(v), Vtyp: 7} }
-	// What b holds beyond the others: one slot from the departed origin c.
-	extra := Slot{Origin: "c", Seq: 1, Patch: []Change{{"z", record("z", "from-c")}}}
-	type ask struct {
-		id   string
-		full bool
-	}
-
-	t.Run("retained member", func(t *testing.T) {
-		target := testRoster("a", "b")
-		target.View.WithinCzarVersion = source.View.WithinCzarVersion + 1
-		target.View.CzarLeaseUntilTm = past
-		store := &reviewStore{cp: Checkpoint{Roster: source}, revision: 1}
-		var asked []ask
-		s := reviewService(t, "a", store, target, func(_ context.Context, id, _ string, _ Roster, full bool) (Snapshot, error) {
-			asked = append(asked, ask{id, full})
-			return Snapshot{Available: true, Seen: map[string]uint64{"c": 1}, Pending: []Slot{extra}}, nil
-		})
-		if err := s.disk.install("a", Checkpoint{Roster: source, Keys: map[string]*Value{"x": record("x", "local")}}); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.reconcile(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if len(asked) != 1 || asked[0] != (ask{"b", false}) {
-			t.Fatalf("a retained member with its own sealed disk asked %+v; want one report from b", asked)
-		}
-		got := store.published
-		if got == nil || !matchesPayload(got.Keys["x"], record("x", "local")) || !matchesPayload(got.Keys["z"], record("z", "from-c")) {
-			t.Fatalf("recovered checkpoint %+v", got)
-		}
-	})
-
-	t.Run("new member", func(t *testing.T) {
-		target := testRoster("a", "b", "d")
-		target.View.WithinCzarVersion = source.View.WithinCzarVersion + 1
-		target.View.CzarLeaseUntilTm = past
-		store := &reviewStore{cp: Checkpoint{Roster: source}, revision: 1}
-		var asked []ask
-		s := reviewService(t, "d", store, target, func(_ context.Context, id, _ string, _ Roster, full bool) (Snapshot, error) {
-			asked = append(asked, ask{id, full})
-			snap := Snapshot{Available: true, Seen: map[string]uint64{}}
-			if full {
-				snap.Keys = map[string]*Value{"x": record("x", "from-a")}
-			}
-			if id == "b" {
-				snap.Seen["c"], snap.Pending = 1, []Slot{extra}
-			}
-			return snap, nil
-		})
-		if err := s.reconcile(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if len(asked) != 2 || asked[0] != (ask{"a", true}) || asked[1] != (ask{"b", false}) {
-			t.Fatalf("a member with no local witness asked %+v; want the full image from a and a report from b", asked)
-		}
-		got := store.published
-		if got == nil || !matchesPayload(got.Keys["x"], record("x", "from-a")) || !matchesPayload(got.Keys["z"], record("z", "from-c")) {
-			t.Fatalf("recovered checkpoint %+v", got)
-		}
-	})
-
-	// A report must never be mistaken for a baseline.
-	if _, err := recoverCut(nil, []Snapshot{{Available: true, Seen: map[string]uint64{}}}); err == nil {
-		t.Fatal("recoverCut accepted a baseline witness that carries no records")
-	}
-}
+// Z7. A view change between members that hold the previous view moves no
+// records: each asks the others what they hold, and writes what it lacks.
+// TestRecovery_SurvivorsReplayWhatAnyOfThemHolds in recovery_test.go checks
+// that, and TestRecovery_JoinerCopiesTheImageInPages the one case in which
+// records do move, a member that has to be given the store. (As first fixed,
+// recovery asked one witness for every record and the rest for reports, and
+// then published every record through the Tube manifest; see Z8.)
 
 // stored opens an in-memory store installed as member id of roster, and a
 // machine on top of it.
@@ -571,32 +459,81 @@ func TestReviewP3_KeyOnlyJournalRecoversTheSameCut(t *testing.T) {
 			t.Fatalf("setup: %s holds %d slots, want %d", m.id, m.seen["a"], len(deliver[f]))
 		}
 	}
-	// Every order of witnesses, from memory (full slots) and from disk.
-	orders := [][]int{{0, 1, 2}, {2, 1, 0}, {1, 0, 2}, {0, 2, 1}}
-	for _, order := range orders {
-		var fromRAM, fromDisk []Snapshot
-		for _, f := range order {
-			fromRAM = append(fromRAM, followers[f].image(true))
-			snap, err := disks[f].snapshot(len(fromDisk) == 0) // only the baseline ships records
-			if err != nil {
-				t.Fatal(err)
+	// The same plan must come out of the members' memory (full slots) and
+	// out of their disks (journals that name keys only), and replaying it
+	// must bring every one of them to the same image.
+	old, next := cp.Roster, laterRoster("b", "c", "d")
+	ids := []string{"b", "c", "d"}
+	fromRAM, fromDisk := map[string]Report{}, map[string]Report{}
+	images := map[string]Snapshot{}
+	for f, id := range ids {
+		fromRAM[id] = heldReport(old, followers[f].image(false))
+		snap, err := disks[f].snapshot(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		images[id] = snap
+		fromDisk[id] = heldReport(old, snap)
+	}
+	same := func(a, b *Value) bool { return a.Key == b.Key && a.Hlc == b.Hlc && matchesPayload(a, b) }
+	for source, reports := range map[string]map[string]Report{"memory": fromRAM, "disk": fromDisk} {
+		plan, err := planView(next, reports)
+		if err != nil || plan.Cut["a"] != 4 {
+			t.Fatalf("%s: plan %+v, %v", source, plan, err)
+		}
+		for _, id := range ids {
+			slots, ok := plan.missing(true, old.View, images[id].Seen)
+			if !ok || len(slots) != 4-int(images[id].Seen["a"]) {
+				t.Fatalf("%s: %s replays %d slots, ok=%t", source, id, len(slots), ok)
 			}
-			fromDisk = append(fromDisk, snap)
+			got := replay(images[id].Keys, slots)
+			if !maps.EqualFunc(got, images["d"].Keys, same) {
+				t.Fatalf("%s: %s arrives at %v, the member that held every slot has %v", source, id, got, images["d"].Keys)
+			}
+			if !matchesPayload(got["x"], word("2")) || !matchesPayload(got["y"], word("4")) || got["z"] != nil || got["gone"] != nil {
+				t.Fatalf("%s: %s recovered %v", source, id, got)
+			}
 		}
-		want, err := recoverCut(nil, fromRAM)
-		if err != nil {
-			t.Fatal(err)
+	}
+}
+
+// Z8. ZeusDB kept its recovery state in Raft: at every view change one member
+// wrote the whole database, as one value, to a Tube table, and every member
+// read it back. Raft is for membership only. The data plane may take the
+// membership upcalls and operating grants from its RMember and must not
+// read or write a Tube key. This test fails if any call to a Tube key
+// operation is added to the package.
+func TestReviewZ8_ZeusDBCallsNoTubeKeyOperation(t *testing.T) {
+	forbidden := map[string]bool{
+		// TubeNode and Session key operations.
+		"Read": true, "Write": true, "CAS": true, "ReadKeyRange": true, "DeleteKey": true, "ShowKeys": true,
+		"MakeTable": true, "DeleteTable": true, "RenameTable": true, "CreateNewSession": true,
+		// Asking Raft nodes who leads is only ever a step toward one of those.
+		"GetPeerListFrom": true, "HelperFindLeader": true,
+	}
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(f os.FileInfo) bool { return !strings.HasSuffix(f.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := 0
+	for _, pkg := range pkgs {
+		for name, file := range pkg.Files {
+			files++
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && forbidden[sel.Sel.Name] {
+					t.Errorf("%s: %s calls %s, a Tube key operation; ZeusDB uses Raft for membership only",
+						name, fset.Position(call.Pos()), sel.Sel.Name)
+				}
+				return true
+			})
 		}
-		got, err := recoverCut(nil, fromDisk)
-		if err != nil {
-			t.Fatal(err)
-		}
-		same := func(a, b *Value) bool { return a.Key == b.Key && a.Hlc == b.Hlc && matchesPayload(a, b) }
-		if !maps.EqualFunc(got, want, same) {
-			t.Fatalf("witness order %v: cut from disk %v differs from the cut of the full slots %v", order, got, want)
-		}
-		if !matchesPayload(got["x"], word("2")) || !matchesPayload(got["y"], word("4")) || got["z"] != nil || got["gone"] != nil {
-			t.Fatalf("witness order %v: recovered %v", order, got)
-		}
+	}
+	if files < 5 {
+		t.Fatalf("looked at %d source files; the package was not found", files)
 	}
 }

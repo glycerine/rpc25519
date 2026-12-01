@@ -9,6 +9,7 @@ import (
 
 	"github.com/glycerine/rpc25519/tube"
 	"github.com/glycerine/rpc25519/tube/dbclient"
+	"github.com/glycerine/rpc25519/tube/storesync"
 )
 
 // Service owns one RMember incarnation. Run is the sole mutator of the
@@ -17,9 +18,10 @@ type Service struct {
 	id            string
 	member        *tube.RMember
 	disk          *replicaStore
-	store         ManifestStore
 	transport     *circuitPeer
-	fetch         snapshotFunc // transport.snapshot, replaceable in tests
+	ask           reportFunc  // transport.report, replaceable in tests
+	pull          imageFunc   // transport.image, replaceable in tests
+	sync          dirSyncFunc // transport.syncDir; nil where there is no directory to take
 	period        time.Duration
 	events        chan func()
 	done          chan struct{}
@@ -31,6 +33,23 @@ type Service struct {
 	activationErr error
 	// ram replaces disk in a RAM-only replica; exactly one of them is set.
 	ram *ramImage
+	// sealed is the machine of the view this replica last installed, once a
+	// newer view has deposed it. Nothing drives it again, so it is the image
+	// the store holds, in memory: what this replica reports to a view
+	// change, and what the next view's machine is built on.
+	sealed *machine
+	// plan is how the view of m was installed, for members that ask later.
+	plan Plan
+	// pages serves m's starting image to members that have to copy it.
+	pages *imagePages
+	// Directory sync (dirsync.go). giving: this replica's database is closed
+	// while its directory is pushed to another member. taking: its store is
+	// closed while its directory is replaced, and this is what it reports to
+	// have held meanwhile. gate admits the one member asked to push.
+	giving   bool
+	taking   *Report
+	gate     storesync.Gate
+	lastSync syncStats
 }
 
 // ConfigZeus configures the ZeusDB data plane of one replica. Everything
@@ -47,20 +66,16 @@ type ConfigZeus struct {
 	// replication alone, as in the published Zeus evaluation: a transaction
 	// is in every member's memory before it is published, and a view change
 	// recovers from the members that remain. Data is lost if every member of
-	// a view stops before the next view is activated, and the tablespace then
-	// stays closed (a new member waits for a witness that cannot answer)
-	// until its activation table in Tube is removed. It is meant for
+	// a view stops before the next view is installed, and the tablespace then
+	// stays closed: a restarted process holds nothing, and the membership
+	// service vouches for no empty replica but the founder. It is meant for
 	// comparing throughput against memory-only systems.
 	RAM_only bool
 }
 
-// ramImage is what a RAM-only replica has in place of its sealed disk: the
-// header a store would carry, and the machine of the last installed view
-// once a newer view has deposed it. A deposed machine is never driven again,
-// so it is the same frozen image a disk would hold.
+// ramImage is what a RAM-only replica has in place of its store's header.
 type ramImage struct {
-	view   diskView
-	sealed *machine
+	view diskView
 }
 
 // header says which view this replica last installed, and as whom.
@@ -74,27 +89,17 @@ func (s *Service) header() diskView {
 	return diskView{}
 }
 
-// image returns the sealed image of the last installed view. Caller has
-// established, from the header and the observed roster, that it is sealed.
+// image returns the sealed image of the last installed view: from the
+// deposed machine if this process ran that view, otherwise from the store
+// an earlier incarnation left. A replica that holds nothing has an empty one.
 func (s *Service) image(full bool) (Snapshot, error) {
-	if s.disk != nil {
+	switch {
+	case s.sealed != nil:
+		return s.sealed.image(full), nil
+	case s.disk != nil:
 		return s.disk.snapshot(full)
 	}
-	if s.ram == nil || s.ram.sealed == nil {
-		return Snapshot{}, ErrUnavailable
-	}
-	return s.ram.sealed.image(full), nil
-}
-
-// adopt records the newly selected checkpoint as this replica's installed
-// view, durably when there is a disk.
-func (s *Service) adopt(cp Checkpoint) error {
-	if s.disk != nil {
-		return s.disk.install(s.id, cp)
-	}
-	s.ram.view = diskView{Cluster: s.ram.view.Cluster, Tablespace: s.ram.view.Tablespace, Owner: s.id, Roster: cp.Roster}
-	s.ram.sealed = nil
-	return nil
+	return Snapshot{Seen: map[string]uint64{}}, nil
 }
 
 // observe adopts a newer roster and deposes the machine of the view it
@@ -107,13 +112,16 @@ func (s *Service) observe(v Roster) bool {
 	s.transport.retireAbsent(v.Members)
 	if s.m != nil {
 		s.m.abort(ErrUnavailable)
-		if s.ram != nil {
-			// Sealed from here on: nothing drives a machine that is no
-			// longer s.m. It is this replica's witness for its view.
-			s.ram.sealed = s.m
+		if s.m.err != nil {
+			s.storageErr = s.m.err // its memory may be ahead of its store
 		}
+		// Sealed from here on: nothing drives a machine that is no longer
+		// s.m. It is what this replica holds for the next view change.
+		s.sealed = s.m
 		s.m = nil
 	}
+	s.plan = Plan{}
+	s.pages = nil
 	return true
 }
 
@@ -146,12 +154,16 @@ func Attach(ctx context.Context, m *tube.RMember, cfg ConfigZeus) (*Service, err
 		return nil, errors.New("ZeusDB already attached to this incarnation")
 	}
 	id := m.TubeClient().GetMyPeerDetail().PeerID
-	s := &Service{id: id, member: m, store: newTubeStore(m), period: cfg.Retry, events: make(chan func()), done: make(chan struct{})}
+	s := &Service{id: id, member: m, period: cfg.Retry, events: make(chan func()), done: make(chan struct{})}
 	if cfg.RAM_only {
 		// Like a store that this incarnation has opened and not installed.
 		s.ram = &ramImage{view: diskView{Cluster: m.Cfg.ClusterID, Tablespace: m.TableSpace, Joined: []string{id}}}
 	} else {
 		path, err := dataPath(m)
+		if err == nil && !m.Cfg.NoDisk {
+			// An earlier process may have stopped while taking a directory.
+			err = storesync.Clean(path)
+		}
 		if err == nil {
 			s.disk, err = openStore(id, path, m.Cfg.ClusterID, m.TableSpace, m.Cfg.NoDisk)
 		}
@@ -167,7 +179,16 @@ func Attach(ctx context.Context, m *tube.RMember, cfg ConfigZeus) (*Service, err
 		attached.Delete(m)
 		return nil, err
 	}
-	s.fetch = s.transport.snapshot
+	s.ask, s.pull = s.transport.report, s.transport.image
+	if s.disk != nil && s.disk.onDisk() {
+		if err := s.startDirSync(); err != nil {
+			s.transport.close()
+			s.closeStore()
+			attached.Delete(m)
+			return nil, err
+		}
+		s.sync = s.transport.syncDir
+	}
 	go func() {
 		<-m.Czar.Halt.Done.Chan
 		if s.started.CompareAndSwap(false, true) {
@@ -320,6 +341,7 @@ type peerExchange struct {
 	delivered exchangeMarks
 	inFlight  bool
 	failed    bool
+	greeted   bool // the first exchange of a view has been sent
 }
 
 func (m *machine) needsExchange(to string, delivered exchangeMarks, retry bool) (exchangeMarks, bool) {
@@ -339,6 +361,12 @@ func (m *machine) needsExchange(to string, delivered exchangeMarks, retry bool) 
 	work := marks.issued > peer.Accepted || marks.published > peer.Validated ||
 		marks.directive > peer.Reached || marks.ticket != 0 ||
 		marks.reached > delivered.reached
+	if _, heard := m.peers[to]; m.barrier && !heard {
+		// Until this member has heard from to, it serves nothing. An
+		// exchange, in either direction, is how each learns that the other
+		// has installed the view.
+		work = true
+	}
 	return marks, work && (marks != delivered || retry)
 }
 
@@ -362,9 +390,13 @@ func (s *Service) sendPending(ctx context.Context, workers *sync.WaitGroup, exch
 			continue
 		}
 		marks, needed := m.needsExchange(id, peer.delivered, retry)
+		if _, heard := m.peers[id]; m.barrier && !heard && !peer.greeted {
+			needed = true // the view's first exchange does not wait for a tick
+		}
 		if !needed {
 			continue
 		}
+		peer.greeted = true
 		pkt, addr := m.packet(id), m.roster.Routes[id]
 		peer.inFlight = true
 		workers.Go(func() {

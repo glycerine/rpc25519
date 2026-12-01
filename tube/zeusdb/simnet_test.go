@@ -139,8 +139,11 @@ func TestServiceDiskRestart(t *testing.T) {
 		future := tube.PhysicalTime48() + 1<<48
 		last := mustTx(t, a, Transaction{{Put, "gone", &Value{Hlc: future}}, {Kind: Delete, Key: "gone"}}).Before[1]
 		stop()
+
+		// The node restarts as a new incarnation and resumes from its store.
+		time.Sleep(time.Second) // the simulated host frees its name
 		cfg.DataDir = filepath.Join(base, "tube-b")
-		b, stop := startMember(t, cfg, "b")
+		b, stop := startMember(t, cfg, "a")
 		defer stop()
 		waitRoster(t, b, 1)
 		out := mustTx(t, b, Transaction{txGet("a"), txGet("b")})

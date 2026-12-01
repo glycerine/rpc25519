@@ -32,6 +32,53 @@ type replicaStore struct {
 	db   *yogadb.FlexDB
 	lock io.Closer
 	view diskView
+	// path is the database directory; noDisk says there is none, and the
+	// database lives in a filesystem in memory.
+	path   string
+	noDisk bool
+	// lastInstall counts the keys the last install wrote and removed.
+	lastInstall installStats
+}
+
+type installStats struct{ written, removed int }
+
+func storeConfig(noDisk bool) *yogadb.Config {
+	return &yogadb.Config{NoDisk: noDisk, DisableBackgroundFlush: noDisk, AutoVacuumPct: 0.2}
+}
+
+// onDisk reports whether the store is a directory that can be copied.
+func (d *replicaStore) onDisk() bool { return !d.noDisk }
+
+// suspend closes the database and keeps the lock, so that the directory is
+// a complete and still image that nobody else opens. resume opens it again.
+func (d *replicaStore) suspend() {
+	if d.db != nil {
+		d.db.Close()
+		d.db = nil
+	}
+}
+
+func (d *replicaStore) resume() error {
+	if d.db != nil {
+		return nil
+	}
+	db, err := yogadb.OpenFlexDB(d.path, storeConfig(d.noDisk))
+	if err != nil {
+		return err
+	}
+	db.AllowReads()
+	d.db = db
+	return nil
+}
+
+// detach closes the database and gives up the lock, so that the directory
+// can be replaced. The store is opened afresh afterwards (reopenStore).
+func (d *replicaStore) detach() {
+	d.suspend()
+	if d.lock != nil {
+		d.lock.Close()
+		d.lock = nil
+	}
 }
 
 func dataPath(m *tube.RMember) (string, error) {
@@ -106,7 +153,27 @@ func diskKey(key string) string {
 
 // openStore runs before the replica becomes visible to any caller.
 func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err error) {
-	d := &replicaStore{view: diskView{Cluster: cluster, Tablespace: tablespace}}
+	return r.openStoreAs(path, cluster, tablespace, noDisk, false, true)
+}
+
+// reopenStore opens, for the incarnation that already had it open, a store
+// directory that may have been replaced by a copy of another member's
+// (dirsync.go). Such a copy can list this incarnation in the roster of the
+// view it holds: its giver installed a view that this incarnation is a
+// member of. With replaced the cells are read from the new directory;
+// otherwise the directory is as it was and the replica keeps its own.
+// Caller holds r.mu.
+func (r *Replica) reopenStore(path, cluster, tablespace string, replaced bool) error {
+	cells := r.cells
+	err := r.openStoreAs(path, cluster, tablespace, false, true, replaced)
+	if err == nil && !replaced {
+		r.cells = cells
+	}
+	return err
+}
+
+func (r *Replica) openStoreAs(path, cluster, tablespace string, noDisk, reopen, restore bool) (err error) {
+	d := &replicaStore{view: diskView{Cluster: cluster, Tablespace: tablespace}, path: path, noDisk: noDisk}
 	if !noDisk {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			return err
@@ -134,7 +201,7 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 			d.close()
 		}
 	}()
-	d.db, err = yogadb.OpenFlexDB(path, &yogadb.Config{NoDisk: noDisk, DisableBackgroundFlush: noDisk, AutoVacuumPct: 0.2})
+	d.db, err = yogadb.OpenFlexDB(path, storeConfig(noDisk))
 	if err != nil {
 		return err
 	}
@@ -161,18 +228,24 @@ func (r *Replica) openStore(path, cluster, tablespace string, noDisk bool) (err 
 			d.view.Owner != "" && d.view.Roster.Members[d.view.Owner] == "" {
 			return errors.New("Hermes database has a different cluster, tablespace or invalid owner")
 		}
-		if d.view.Roster.Members[r.id] != "" || slices.Contains(d.view.Joined, r.id) {
+		if !reopen && (d.view.Roster.Members[r.id] != "" || slices.Contains(d.view.Joined, r.id)) {
 			return errors.New("reopening a Hermes database requires a fresh Tube incarnation")
 		}
-		if err := r.restore(d); err != nil {
-			return err
+		if restore {
+			if err := r.restore(d); err != nil {
+				return err
+			}
 		}
 	} else if d.db.Len() != 0 {
 		return errors.New("Hermes database contains keys without an installed view")
+	} else if restore {
+		r.cells = make(map[string]*cell)
 	}
-	d.view.Joined = append(d.view.Joined, r.id)
-	if err := d.db.Update(d.view.save); err != nil {
-		return err
+	if !slices.Contains(d.view.Joined, r.id) {
+		d.view.Joined = append(d.view.Joined, r.id)
+		if err := d.db.Update(d.view.save); err != nil {
+			return err
+		}
 	}
 	r.disk = d
 	return nil
@@ -219,12 +292,7 @@ func (r *Replica) restore(d *replicaStore) error {
 }
 
 func (d *replicaStore) close() {
-	if d.db != nil {
-		d.db.Close()
-	}
-	if d.lock != nil {
-		d.lock.Close()
-	}
+	d.detach()
 }
 
 func (d *replicaStore) read(key string, current *Value) (*Value, error) {
@@ -246,6 +314,10 @@ func (d *replicaStore) read(key string, current *Value) (*Value, error) {
 func (r *Replica) persist(key string, state *KeyState) bool {
 	if r.disk == nil {
 		return true
+	}
+	if r.disk.db == nil {
+		r.failStore(errors.New("the store is closed for a directory copy"))
+		return false
 	}
 	err := r.disk.db.Update(func(tx *yogadb.WriteTx) error {
 		return writeCell(tx, key, state)
@@ -319,28 +391,52 @@ func (view diskView) save(tx *yogadb.WriteTx) error {
 	return err
 }
 
-// install atomically replaces the previous owner's keys and the identity
-// that can vouch for them. Ordinary deletes here are rollbackable in YogaDB.
+// sameState reports whether two accepted states are the same on disk.
+func sameState(a, b *KeyState) bool {
+	return a.Revision == b.Revision && a.ID == b.ID && a.Clock == b.Clock &&
+		a.Reply.Swapped == b.Reply.Swapped && sameValue(a.Value, b.Value) && sameValue(a.Reply.Before, b.Reply.Before)
+}
+
+func sameValue(a, b *Value) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Key == b.Key && a.Hlc == b.Hlc && a.Vtyp == b.Vtyp && bytes.Equal(a.Value, b.Value)
+}
+
+// install atomically makes the store hold next, under the identity that can
+// vouch for it. old is what the store holds now, so only the keys whose
+// state differs are written: a view change among replicas that hold the
+// previous view touches the few keys they disagreed on, not every key.
+// Ordinary deletes here are rollbackable in YogaDB.
 func (d *replicaStore) install(owner string, roster Roster, old, next map[string]*cell) error {
 	view := d.view
 	view.Owner, view.Roster, view.Joined = owner, roster, nil
+	var stats installStats
 	err := d.db.Update(func(tx *yogadb.WriteTx) error {
+		stats = installStats{}
 		for key, c := range old {
 			if next[key] == nil && c.state.Revision != 0 {
 				if err := writeCell(tx, key, nil); err != nil {
 					return err
 				}
+				stats.removed++
 			}
 		}
 		for key, c := range next {
+			if was := old[key]; was != nil && was.state.Revision != 0 && sameState(&was.state, &c.state) {
+				continue
+			}
 			if err := writeCell(tx, key, &c.state); err != nil {
 				return err
 			}
+			stats.written++
 		}
 		return view.save(tx)
 	})
 	if err == nil {
 		d.view = view
+		d.lastInstall = stats
 	}
 	return err
 }

@@ -135,6 +135,20 @@ type Roster struct {
 	View    tube.RMVersionTuple
 	Members map[string]string // Tube incarnation -> member name
 	Routes  map[string]string // Tube incarnation -> rpc25519 server URL
+	// Tenure is what the membership service vouches for, by member: the
+	// view since which that member's node has been in the roster without a
+	// break. Recovery uses it to tell a current store from a stale one.
+	Tenure map[string]Tenure
+}
+
+// Tenure mirrors the tenure fields of tube.PeerDetailPlus. A zero Epoch
+// means the membership service does not vouch for the member.
+type Tenure struct {
+	Epoch, Version int64
+	// Founder marks the incarnation that created the tablespace's membership
+	// and has been in every view since. Only it may start the tablespace
+	// empty.
+	Founder bool
 }
 
 type Checkpoint struct {
@@ -268,6 +282,26 @@ type Replica struct {
 	failed   chan struct{}
 	storeErr error
 	stopped  bool
+
+	// View changes (membership.go).
+	//
+	// barrier: serve nothing in a view until every member is known to have
+	// installed it. Until then a later view may be recovered without the
+	// image this one starts from. Service sets it. heard is who has.
+	barrier bool
+	heard   map[string]bool
+	// touched: a state was proposed or accepted in data, so the cells are
+	// no longer exactly the image it started from.
+	touched bool
+	plan    Plan     // how data was installed, for members that ask later
+	pages   []string // key order of the starting image, for copies
+	// Directory sync (dirsync.go). giving: the database is closed while its
+	// directory is pushed to another member. taking: the store is closed
+	// while its directory is replaced, and this is what the replica reports
+	// to have held meanwhile.
+	giving   bool
+	taking   *Report
+	lastSync syncStats
 }
 
 func NewReplica(incarnation string, drift time.Duration, now func() time.Time) (*Replica, error) {
@@ -280,6 +314,7 @@ func NewReplica(incarnation string, drift time.Duration, now func() time.Time) (
 func copyRoster(v Roster) Roster {
 	v.Members = maps.Clone(v.Members)
 	v.Routes = maps.Clone(v.Routes)
+	v.Tenure = maps.Clone(v.Tenure)
 	return v
 }
 
@@ -323,19 +358,65 @@ func (r *Replica) open() bool {
 		r.lapsed = r.granted.Until
 		return false
 	}
+	return r.ready()
+}
+
+// ready reports whether every other member of the installed view is known to
+// have installed it. Caller holds r.mu and has checked r.data.
+func (r *Replica) ready() bool {
+	return !r.barrier || len(r.heard) >= len(r.data.Members)-1
+}
+
+// greet records that member from has installed view, and reports whether
+// this replica has. A member greets only after it has installed, so one
+// exchange tells both sides.
+func (r *Replica) greet(from string, view tube.RMVersionTuple) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.storeErr != nil || r.data == nil || from == r.id || r.data.Members[from] == "" ||
+		!r.data.View.VersionEqual(&view) {
+		return false
+	}
+	if !r.heard[from] {
+		r.heard[from] = true
+		r.notify()
+	}
 	return true
 }
 
-// install takes only an activation selected by the Tube manifest store.
-// Repeated reads of the same manifest must never roll a live replica back.
+// unheard lists the members of the installed view that this replica has not
+// heard from yet.
+func (r *Replica) unheard() (v Roster, ids []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped || r.data == nil || !r.barrier || r.observed == nil || !r.data.View.VersionEqual(&r.observed.View) {
+		return
+	}
+	for id := range r.data.Members {
+		if id != r.id && !r.heard[id] {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return *r.data, ids
+}
+
+// install makes the checkpoint this replica's state and starts its view.
+// It never rolls a live replica back.
 func (r *Replica) install(cp Checkpoint) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.installPlan(cp, Plan{})
+}
+
+// installPlan is install for a view change that was decided by plan. Caller
+// holds r.mu.
+func (r *Replica) installPlan(cp Checkpoint, plan Plan) error {
 	v := cp.Roster
 	if r.storeErr != nil {
 		return r.storeErr
 	}
-	if r.stopped || r.observed == nil || !v.View.VersionEqual(&r.observed.View) || !sameMembers(v, *r.observed) ||
+	if r.stopped || r.giving || r.observed == nil || !v.View.VersionEqual(&r.observed.View) || !sameMembers(v, *r.observed) ||
 		v.Members[r.id] == "" || r.data != nil && !v.View.VersionGT(&r.data.View) {
 		return ErrUnavailable
 	}
@@ -358,6 +439,8 @@ func (r *Replica) install(cp Checkpoint) error {
 	}
 	r.cells = cells
 	r.data = &v
+	r.clock = max(r.clock, plan.Clock)
+	r.plan, r.heard, r.touched, r.pages = plan, map[string]bool{}, false, nil
 	r.notify()
 	return nil
 }
@@ -551,6 +634,7 @@ func (r *Replica) drive(c *cell, key string) []Message {
 		}
 		value, reply := chosen.apply(c.state.Value, version, swapped)
 		c.state = KeyState{Value: value, Clock: max(c.state.Clock, version), ID: chosen.ID, Revision: c.state.Revision + 1, Reply: reply}
+		r.touched = true
 		if !r.persist(key, &c.state) {
 			return nil
 		}
@@ -621,6 +705,7 @@ func (r *Replica) receive(c *cell, m Message) []Message {
 				return nil
 			}
 			c.state = *m.State.clone()
+			r.touched = true
 			r.clock = max(r.clock, c.state.Clock)
 			if !r.persist(m.Key, &c.state) {
 				return nil

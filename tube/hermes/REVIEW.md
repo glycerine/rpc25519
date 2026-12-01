@@ -18,6 +18,8 @@ The core protocol is sound. I could not construct a safety violation in the INV/
 | H4 | Low | Usability | `Service.Do` turns permanent client errors into a hang until the deadline | `TestReviewH4_DoHidesPermanentErrors` |
 | H9 | Low | Robustness | One caller's short deadline closes the circuit shared with replication traffic | `TestReviewH9_CallerDeadlineMustNotCloseSharedCircuit` (synctest) |
 | H6 | Low | Hardening | A grant already seen expired serves again if the wall clock steps back | `TestReviewH6_ExpiredGrantStaysExpiredWhenClockStepsBack` |
+| H11 | Critical | Architecture | Recovery state and every key's data went through a Tube manifest at each view change (ZeusDB Z8) | `TestReviewH11_HermesCallsNoTubeKeyOperation`, `TestReviewH11_LargeDatastoreSurvivesViewChangesWithoutRaft` (synctest) |
+| H12 | High | Availability | A node that restarts under its name beside a surviving member could not be reached by it: the shared server found the dead connection of the earlier process | `TestDirectorySyncSendsOnlyWhatDiffers` (synctest) |
 | T1 | Test | Flake | `TestTubeMembershipAndActivation` fails 7 of 14 times after another synctest test, 4 of 358 alone | existing test |
 
 All eleven red tests are checked in. Each failed for the stated reason on the reviewed tree, and each passes now: the fixes described below have since been applied to the working tree (see **Status** next). The findings are written as found; the quoted test output is from before the fixes.
@@ -47,11 +49,11 @@ Every finding above has been fixed, and the legacy formats are gone (S1). H2 to 
 | H8 | `Run`'s cleanup requests the member to stop; a malformed upcall is skipped instead of ending `Run` | `service.go` |
 | H9 | A link is retired when the peer has left requests unanswered for `circuitTimeout`, tracked per link, not when one caller's deadline passes | `circuit.go` |
 | H10 | `tubeStore.Load` probes each voter with its own bound, as ZeusDB does | `membership.go` |
-| T1 | Root cause fixed: the member heartbeat no longer closes any connection; a member keeps its Raft connections, and the discovery restart closes only connections to Raft nodes (see T1). The single-shot call is also retried, and the transport reports `errLinkDown` instead of `ErrUnavailable` | `../tube.go`, `../czar.go`, `tube_test.go`, `circuit.go` |
+| T1 | Root cause fixed: the member heartbeat no longer closes any connection; a member keeps its Raft connections, and the discovery restart closes only connections to Raft nodes (see T1). The test's call is a single attempt again, and the transport reports `errLinkDown` instead of `ErrUnavailable` | `../tube.go`, `../czar.go`, `tube_test.go`, `circuit.go` |
 | S1 | All readers for earlier disk, checkpoint and snapshot formats removed, with no backwards compatibility, as you directed. `wire_gen.go` regenerated with greenpack. `TestReplayPreservesPriorCASDecision`, `TestReadOriginalCheckpoint` and `TestCompactLegacyDiskAndCheckpoint` deleted; the helper in `TestYogaDBReplaceHistory` builds its states directly. README updated | `replica.go`, `storage.go`, `membership.go`, `circuit.go`, `wire.go`, `wire_gen.go` |
 | S3 | Done along the way: `Replica.validated` is the one place a cell becomes Valid | `replica.go` |
 
-Two existing tests were edited, both in `tube_test.go`: the T1 retry, and `checkCircuitReconnect`, whose 250 ms context now has to outlast `circuitTimeout` because under the H9 rule a caller's own short deadline no longer retires a link.
+One existing test helper was edited, in `tube_test.go`: `checkCircuitReconnect`, whose 250 ms context now has to outlast `circuitTimeout` because under the H9 rule a caller's own short deadline no longer retires a link.
 
 Verification on the fixed tree:
 
@@ -65,7 +67,7 @@ Not done, on purpose:
 - The simplifications S2 and S4 to S9. They are refactors better reviewed on their own.
 - H6 is the latch only. Anchoring the deadline to the monotonic clock is still worth doing.
 - H5 reclaims cells but `Tick` still sorts all of them; the work set in S5 is the follow-up.
-- After a discovery restart (leader lost or changing) a Tube client operation still fails with "no leader known" until the caller rediscovers the leader; H10's per-voter probe does that for the manifest. Making the Tube client rediscover by itself would remove that fallback from Hermes and ZeusDB. It is a change inside `tube.go`'s client path that I have not made.
+- (Moot since H11.) Hermes no longer makes any Tube client operation, so the "no leader known" fallback that H10 added for manifest reads went with the manifest.
 
 ## Findings
 
@@ -259,6 +261,43 @@ a grant already observed as expired served again after the clock stepped back: d
 
 The fence in `reconcile` (`membership.go:308`) has the mirror-image exposure to a forward step at the reconciler. I see no cheap fix for that one; it stays an assumption.
 
+### H11 · Hermes kept its recovery state, and all of its data, in Raft
+
+**Where.** `membership.go` as reviewed: `ManifestStore`, `tubeStore.Load` and `Publish`, `Checkpoint.Keys`, `reconcile`.
+
+**What happened.** The same design as ZeusDB had (Z8 in `../zeusdb/REVIEW.md`). To activate a view, one replica wrote the recovered state of every key as one value to a Tube table, and every replica read it back. Raft is for membership only, so this was a design defect, and the first version of this review did not report it. It also bounded the datastore by one Tube value; for ZeusDB the measured cliff was about 0.6 MB, after which no view change ever completes. And `replicaStore.install` rewrote every key at every view change.
+
+**Fix.** Hermes now reads and writes nothing in Tube. A view change is settled among the members of the new view:
+
+- Each reports what it holds: the view its store last installed and, if it ran that view in this process, its accepted states for the keys it has not seen validated.
+- Who is current is decided by the membership service's tenure (`../czar.go`), as in ZeusDB: the base is the newest view held by a store whose node has been in the roster since.
+- The image is the accepted state of one store at the base, the donor. That is the rule Hermes already had (any one sealed member's accepted state holds every committed write); what the manifest's compare-and-swap used to choose is now a function of the reports, so every member picks the same donor.
+- A member at the base that knows its unvalidated keys takes the donor's states for the keys that either of them has unvalidated, and writes nothing else. `proof/Hermes.tla` gained the invariant this relies on, `ValidAgree`: members that have a key validated in the same view hold it in the same state (573,424 and 262,808 states, both configurations).
+- Any other member is given the image by a member that has installed the view: by directory sync through the jsync API when both have a directory (`dirsync.go`, shared code in `../storesync`), otherwise key by key in pages. You decided against recording pending keys on disk, so a process restarted on its predecessor's store is in this group.
+- Nothing is served in a view until every member has installed it (`Replica.barrier`).
+- `replicaStore.install` writes only the keys whose state differs.
+
+**Tests.**
+
+- `TestReviewH11_HermesCallsNoTubeKeyOperation` parses the package and fails on any call to a Tube key operation. It was red until this change.
+- `TestReviewH11_LargeDatastoreSurvivesViewChangesWithoutRaft` (synctest, real Tube membership, stores on disk) takes a 3 MiB datastore through two joins by directory sync, the loss of the founder (which is the czar), after which the survivors write no key at all, and a restart of a survivor on its own store.
+- `TestDirectorySyncSendsOnlyWhatDiffers` (synctest): 2,092,433 bytes to give a 2 MiB store to an empty member, 267,279 bytes to bring a returning member up after two 100 KiB keys changed. `TestDirectorySyncOverTCP` runs it over real sockets.
+- `recovery_test.go` has the cases one by one: survivors take the donor's state for the keys they differ on and copy nothing; a restarted store is given the image; the stale returner cannot seed a view; nothing is served behind the barrier; an image is copied in pages; base and donor are a function of the reports; an install writes only what differs.
+- The existing suites were converted from the manifest fake to reports between replicas. `TestFaultSchedules` now runs with the barrier on, as a service does. Two tests changed meaning: `TestYogaDBServiceRestart` restarts the same node (a store under another node's name, alone, is not vouched for and stays closed), and the T1 test that counted failed manifest reads is gone with the manifest.
+- `proof/check.sh` passes with the new invariant.
+
+**Not modelled separately for Hermes.** The tenure, report-completeness and barrier arguments are model-checked in `../zeusdb/proof/Recovery.tla`. Hermes' own model still has one checkpoint chosen at the view boundary and installed by all; it does not model how the donor is chosen or the directory copy.
+
+### H12 · A restarted node could not be reached by a surviving member
+
+**Where.** `circuit.go`, `link`: outbound circuits were opened with `StartRemotePeerAndGetCircuit` on the member's shared rpc25519 server.
+
+**What happened.** The shared server finds a connection to a peer by its address. After that peer's process has restarted, the server can find the connection the earlier process had made to it, which is dead, and every request then times out (`time-out waiting for call to complete`), for as long as the stale entry stays. A node that came back under its name beside a surviving member could ask that member, and could not be asked by it. With the manifest this showed only as writes that never committed after such a rejoin; with reports between members it stops the view change, which is how I found it. ZeusDB did not have it: each of its links owns a client.
+
+**Fix.** Each Hermes link now owns its client, as in ZeusDB (`circuitPeer.dial`), and links to incarnations that have left the roster are retired (`retireAbsent`). `BenchmarkTransactionsRAM` is unchanged by it (Put about 1,900 txn/s, Put8Clients about 10,300).
+
+**Test.** `TestDirectorySyncSendsOnlyWhatDiffers` stops a member, waits for its node to be dropped, and starts it again under the same name beside the member that stayed. Before the change the member that stayed could not get its report.
+
 ### T1 · `TestTubeMembershipAndActivation` is flaky, and order-dependent
 
 On the untouched tree the test fails at `tube_test.go:265` (line 305 before the benchmark helpers moved to `cluster_test.go`), always with the same message:
@@ -301,15 +340,15 @@ What remains of the mechanism, in `tube.go`: `closeAutoClientSockets` is still c
 Red tests, all green now:
 
 - `TestReviewT1_MemberHeartbeatMustNotCloseHermesCircuits`: a Hermes link survives the member's heartbeats.
-- `TestReviewT1_HeartbeatMustNotCloseRaftConnectionInUse`: no manifest read fails while a member joins a healthy cluster (4 of 34 failed before).
+- `TestReviewT1_HeartbeatMustNotCloseRaftConnectionInUse` counted manifest reads that failed while a member joined a healthy cluster (4 of 34 before). It went with the manifest (H11): Hermes reads nothing from Raft now.
 - `TestReviewT1_IdleMemberKeepsItsRaftConnections`: after 30 idle heartbeats the member still holds its Raft connections, the leader's among them, and its next manifest read succeeds.
 - `TestReviewT1_OnlyRaftNodeAutoClientsAreClosed` in `tube/`: the discovery restart is scoped to Raft nodes.
 
-I checked causation directly: with only the one call in `czar.go` disabled the first test passed, and it failed again when the call was restored.
+I checked causation on the original flaky test too. On the pre-fix commit `0c5c474d`, run after `TestYogaDBServiceRestart`, `TestTubeMembershipAndActivation` failed 11 of 32 times, always with the message above. With that one call in `czar.go` removed by a build overlay and nothing else changed, it failed 0 of 32.
 
 On the order dependence: I found no protocol state leaking between tests. The failure needs a request to overlap a once-per-second close, so it depends on phase, and what ran earlier in the process shifts the phase. With the close gone there is no window left, so I did not pursue which shared stream shifts it.
 
-**Fix.** Retry that call until it returns `ErrOutcomeUnknown` or a deadline passes, as `checkCircuitReconnect` already does for its read. Also give the transport its own error for "link down": today `ErrUnavailable` ("replica has no active leased data view") is returned for a closed circuit, which is what made this failure misleading.
+**Fix.** The root cause above. The test makes its single attempt again: I first added a retry there, and took it out once the cause was fixed, because a retry would hide the close coming back. (On today's tree the single attempt passes even with the heartbeat close restored, 0 of 16, because the other fixes moved the timing. The overlay run on `0c5c474d` is the evidence, not that.) The transport also has its own error for "link down" now: `ErrUnavailable` ("replica has no active leased data view") used to be returned for a closed circuit, which is what made this failure misleading.
 
 ## Simplifications
 

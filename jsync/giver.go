@@ -174,7 +174,7 @@ func (s *SyncService) Giver(ctx0 context.Context, ckt *rpc.Circuit, myPeer *rpc.
 					continue
 				}
 				sz, mod := fi.Size(), fi.ModTime()
-				if syncReq.TakerFileSize == sz && syncReq.TakerModTime.Equal(mod) {
+				if !syncReq.IgnoreTimes && syncReq.TakerFileSize == sz && syncReq.TakerModTime.Equal(mod) {
 					//vv("giver: OpRsync_LazyTakerWantsToPull: size + modtime match. nothing to do, tell taker. syncReq.GiverPath = '%v'", syncReq.GiverPath)
 					// let the taker know they can stop with this file.
 					ack := myPeer.NewFragment()
@@ -620,7 +620,7 @@ func (s *SyncService) remoteGiverAreDiffChunksNeeded(
 	fi, err := os.Stat(syncReq.GiverPath)
 	panicOn(err)
 	sz, mod := fi.Size(), fi.ModTime()
-	if syncReq.TakerFileSize == sz && syncReq.TakerModTime.Equal(mod) {
+	if !syncReq.IgnoreTimes && syncReq.TakerFileSize == sz && syncReq.TakerModTime.Equal(mod) {
 		//vv("remoteGiverAreDiffChunksNeeded(): size + modtime match. nothing to do, tell taker. syncReq.GiverPath = '%v'", syncReq.GiverPath)
 
 		// Include metadata even when the file data does not need transferring.

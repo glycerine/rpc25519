@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"math"
-	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -21,9 +21,12 @@ type fixture struct {
 func newFixture(t testing.TB, ids ...string) *fixture {
 	t.Helper()
 	f := &fixture{now: time.Unix(100, 0), nodes: map[string]*Replica{}}
-	f.v = Roster{View: tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 1, CzarLeaseUntilTm: f.now.Add(time.Minute)}, Members: map[string]string{}}
+	f.v = Roster{View: tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 1, CzarLeaseUntilTm: f.now.Add(time.Minute)},
+		Members: map[string]string{}, Routes: map[string]string{}, Tenure: map[string]Tenure{}}
 	for _, id := range ids {
 		f.v.Members[id] = id
+		// As members of a long-standing roster have: in it since its start.
+		f.v.Tenure[id] = Tenure{Epoch: 1}
 	}
 	for _, id := range ids {
 		r, err := NewReplica(id, 0, func() time.Time { return f.now })
@@ -38,6 +41,74 @@ func newFixture(t testing.TB, ids ...string) *fixture {
 		f.nodes[id] = r
 	}
 	return f
+}
+
+// later is a view after f.v of the given members, each named after its id
+// and each with the standing f.v gives it (none, for a newcomer).
+func (f *fixture) later(ids ...string) Roster {
+	v := Roster{View: f.v.View, Members: map[string]string{}, Routes: map[string]string{}, Tenure: map[string]Tenure{}}
+	v.View.WithinCzarVersion++
+	for _, id := range ids {
+		v.Members[id] = id
+		if t, ok := f.v.Tenure[id]; ok {
+			v.Tenure[id] = t
+		}
+	}
+	return v
+}
+
+// net reaches the fixture's replicas the way from's circuits would. The
+// members listed as down do not answer.
+func (f *fixture) net(from string, down ...string) recovery {
+	reach := func(id string) *Replica {
+		if slices.Contains(down, id) {
+			return nil
+		}
+		return f.nodes[id]
+	}
+	return recovery{
+		ask: func(_ context.Context, id, _ string, view tube.RMVersionTuple, keys []string) (Report, error) {
+			if r := reach(id); r != nil {
+				if rep, ok := r.report(from, ReportRequest{View: view, Keys: keys}); ok {
+					return rep, nil
+				}
+			}
+			return Report{}, ErrUnavailable
+		},
+		pull: func(_ context.Context, id, _ string, view tube.RMVersionTuple) (map[string]*KeyState, error) {
+			r := reach(id)
+			if r == nil {
+				return nil, ErrUnavailable
+			}
+			return copyImage(view, func(q ImageRequest) (ImagePage, error) {
+				if page, ok := r.page(from, q); ok {
+					return page, nil
+				}
+				return ImagePage{}, ErrUnavailable
+			})
+		},
+	}
+}
+
+// accepted returns the states a replica holds, as a view change would take
+// them from it.
+func accepted(r *Replica) map[string]*KeyState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	keys := map[string]*KeyState{}
+	for key, c := range r.cells {
+		if c.state.Revision != 0 {
+			keys[key] = c.state.clone()
+		}
+	}
+	return keys
+}
+
+// lease gives r an operating grant for v that is good for a minute.
+func (f *fixture) lease(r *Replica, v Roster) {
+	g := v.View
+	g.CzarLeaseUntilTm = f.now.Add(time.Minute)
+	r.Renew(tube.OperatingLeaseRenewal{Vers: g, Until: g.CzarLeaseUntilTm})
 }
 
 func packetTo(t testing.TB, ms []Message, id string, k MessageKind) Message {
@@ -160,11 +231,11 @@ func TestSingleMemberReceiptsAndLeaseBinding(t *testing.T) {
 	if _, _, err := r.Try(q); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("new member served before transfer")
 	}
-	snap := r.snapshot(f.v.View)
-	if !snap.Available || snap.Keys[""].Revision != 2 {
-		t.Fatal(snap)
+	held := accepted(r)
+	if held[""] == nil || held[""].Revision != 2 {
+		t.Fatal(held)
 	}
-	if err := r.install(Checkpoint{next, snap.Keys}); err != nil {
+	if err := r.install(Checkpoint{next, held}); err != nil {
 		t.Fatal("install")
 	}
 	r.Observe(f.v)
@@ -310,51 +381,40 @@ func TestRecordVersionAndOwnership(t *testing.T) {
 	}
 }
 
-type memoryStore struct {
-	cp      Checkpoint
-	version int64
-	fail    bool
-}
-
-func (m *memoryStore) Load(context.Context) (Checkpoint, int64, error) { return m.cp, m.version, nil }
-func (m *memoryStore) Publish(_ context.Context, v int64, c Checkpoint) error {
-	if v != m.version || m.fail {
-		return errors.New("CAS failed")
-	}
-	m.cp = c
-	m.version++
-	return nil
-}
-
-func TestInterruptedHandoff(t *testing.T) {
-	f := newFixture(t, "a", "b")
-	a, b := f.nodes["a"], f.nodes["b"]
-	q := Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("pending")}
-	a.Try(q)
-	a.Tick()
-	next := Roster{View: f.v.View, Members: map[string]string{"b": "b"}}
-	next.View.WithinCzarVersion++
-	b.Observe(next)
-	a.Observe(next)
-	store := &memoryStore{cp: Checkpoint{Roster: f.v}, version: 1}
-	fetch := func(_ context.Context, id, name string, v tube.RMVersionTuple) (SnapshotReply, error) {
-		return f.nodes[id].snapshot(v), nil
-	}
-	ctx := context.Background()
-	if err := b.reconcile(ctx, store, fetch); err != nil || store.version != 1 {
-		t.Fatal("expired before barrier")
-	}
-	f.now = next.View.CzarLeaseUntilTm
-	store.fail = true
-	if err := b.reconcile(ctx, store, fetch); err == nil || b.data.View.VersionEqual(&next.View) {
-		t.Fatal("installed losing CAS")
-	}
-	store.fail = false
-	if err := b.reconcile(ctx, store, fetch); err != nil {
-		t.Fatal(err)
-	}
-	if state := store.cp.Keys["k"]; state == nil || state.ID != q.ID || state.Clock == 0 || !bytes.Equal(state.Value.Value, q.Write.Value) {
-		t.Fatal(store.cp)
+// A view change waits out the previous view's lease, and then starts from
+// what a survivor accepted. A write the survivor had accepted is kept even
+// though its coordinator is gone; one that never reached the survivor is
+// not, and was never acknowledged.
+func TestViewChangeWaitsForTheFenceAndKeepsWhatSurvivorsAccepted(t *testing.T) {
+	for _, reached := range []bool{false, true} {
+		f := newFixture(t, "a", "b")
+		a, b := f.nodes["a"], f.nodes["b"]
+		q := Request{Key: "k", ID: 1, Kind: Put, Write: Bytes("pending")}
+		a.Try(q)
+		inv := a.Tick()
+		if reached {
+			b.Deliver(packetTo(t, inv, "b", Invalidate))
+		}
+		next := f.later("b")
+		b.Observe(next)
+		a.Observe(next)
+		ctx := context.Background()
+		if err := b.reconcile(ctx, f.net("b")); err != nil || b.data.View.VersionEqual(&next.View) {
+			t.Fatal("installed before the previous view's lease ran out", err)
+		}
+		f.now = next.View.CzarLeaseUntilTm
+		if err := b.reconcile(ctx, f.net("b")); err != nil || !b.data.View.VersionEqual(&next.View) {
+			t.Fatal(err)
+		}
+		c := b.cells["k"]
+		switch {
+		case reached && (c == nil || c.state.ID != q.ID || c.state.Clock == 0 || !bytes.Equal(c.state.Value.Value, q.Write.Value)):
+			t.Fatal("the new view lost a write its only member had accepted", c)
+		case reached && !c.valid:
+			t.Fatal("a recovered state is not readable in the new view")
+		case !reached && c != nil && c.state.Revision != 0:
+			t.Fatal("the new view holds a write its only member never accepted", c.state)
+		}
 	}
 }
 
@@ -385,50 +445,85 @@ func TestLostFetchAddReplyIsIdempotentAfterHandoff(t *testing.T) {
 	a.Try(second)
 	a.Tick()
 	requireResult(t, a, second, Result{Before: Bytes("\xff")})
-	next := f.v
+	next := copyRoster(f.v)
 	next.View.CzarLeaseEpoch++
 	a.Observe(next)
-	shadow := a.snapshot(f.v.View)
-	a.install(Checkpoint{next, shadow.Keys})
-	a.Renew(tube.OperatingLeaseRenewal{Vers: next.View, Until: next.View.CzarLeaseUntilTm})
+	f.now = next.View.CzarLeaseUntilTm
+	if err := a.reconcile(context.Background(), f.net("a")); err != nil {
+		t.Fatal(err)
+	}
+	f.lease(a, next)
 	requireResult(t, a, second, Result{Before: Bytes("\xff")})
 	requireResult(t, a, Request{ID: 3}, Result{Before: Bytes("\x01\x00")})
 }
 
-func TestActivationRequiresSourceIncarnation(t *testing.T) {
+// A replica that holds nothing cannot start a tablespace that exists, even
+// when the membership service vouches for its node: only the founder starts
+// a tablespace empty. It stays closed and says why.
+func TestEmptyReplicaCannotStartAnExistingTablespace(t *testing.T) {
 	f := newFixture(t, "a", "b")
 	r, _ := NewReplica("fresh", 0, func() time.Time { return f.now })
-	next := Roster{View: f.v.View, Members: map[string]string{"fresh": "a"}}
-	next.View.WithinCzarVersion++
+	f.nodes["fresh"] = r
+	next := f.later("fresh")
+	next.Members["fresh"] = "a"
+	next.Tenure["fresh"] = Tenure{Epoch: 1}
 	r.Observe(next)
 	f.now = next.View.CzarLeaseUntilTm.Add(time.Second)
-	store := &memoryStore{cp: Checkpoint{Roster: f.v}, version: 9}
-	if err := r.reconcile(context.Background(), store, func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error) {
-		return SnapshotReply{}, ErrUnavailable
-	}); err == nil {
-		t.Fatal("fresh incarnation supplied old data")
+	if err := r.reconcile(context.Background(), f.net("fresh")); !errors.Is(err, errNoCurrentReplica) {
+		t.Fatal("an empty incarnation opened the tablespace", err)
 	}
-	if store.version != 9 || r.data != nil {
-		t.Fatal("failed handoff changed state")
+	if r.data != nil {
+		t.Fatal("a failed view change installed a view")
+	}
+	// The founder of a tablespace does start it empty.
+	next.Tenure["fresh"] = Tenure{Epoch: 1, Founder: true}
+	founder, _ := NewReplica("fresh", 0, func() time.Time { return f.now })
+	f.nodes["fresh"] = founder
+	founder.Observe(next)
+	if err := founder.reconcile(context.Background(), f.net("fresh")); err != nil || founder.data == nil {
+		t.Fatal("the founder did not start its tablespace", err)
 	}
 }
 
-func TestShadowWitnessCannotLoseVisibleData(t *testing.T) {
+// A member that never installed the view it was listed in holds nothing.
+// Alone, it stays closed. Beside a member that holds the data, it is given
+// the data.
+func TestMemberThatHoldsNothingIsGivenTheImage(t *testing.T) {
 	f := newFixture(t, "a")
+	a := f.nodes["a"]
+	a.Try(Request{Key: "x", ID: 1, Kind: Put, Write: Bytes("survived")})
+	a.Tick()
 	shadow, _ := NewReplica("b", 0, func() time.Time { return f.now })
-	source := Roster{View: f.v.View, Members: map[string]string{"a": "a", "b": "b"}}
-	source.View.WithinCzarVersion++
-	cp := Checkpoint{source, map[string]*KeyState{"x": {Value: &Value{Key: "x", Value: []byte("survived"), Hlc: 12}, Revision: 1, ID: 1, Clock: 12}}}
-	target := Roster{View: source.View, Members: map[string]string{"b": "b"}}
-	target.View.WithinCzarVersion++
-	f.now = target.View.CzarLeaseUntilTm.Add(time.Second)
-	shadow.Observe(target)
-	store := &memoryStore{cp, 3, false}
-	err := shadow.reconcile(context.Background(), store, func(context.Context, string, string, tube.RMVersionTuple) (SnapshotReply, error) {
-		return SnapshotReply{}, ErrUnavailable
-	})
-	if err != nil || store.version != 4 || !reflect.DeepEqual(store.cp.Keys["x"], cp.Keys["x"]) {
-		t.Fatal(store, err)
+	f.nodes["b"] = shadow
+
+	alone := f.later("b")
+	alone.Tenure["b"] = Tenure{Epoch: 1, Version: alone.View.WithinCzarVersion}
+	shadow.Observe(alone)
+	f.now = alone.View.CzarLeaseUntilTm.Add(time.Second)
+	if err := shadow.reconcile(context.Background(), f.net("b")); !errors.Is(err, errNoCurrentReplica) || shadow.data != nil {
+		t.Fatal("a member that holds nothing opened the tablespace on its own", err)
+	}
+
+	both := f.later("a", "b")
+	both.View.WithinCzarVersion++
+	both.Tenure["b"] = Tenure{Epoch: 1, Version: alone.View.WithinCzarVersion}
+	a.Observe(both)
+	shadow.Observe(both)
+	f.now = both.View.CzarLeaseUntilTm.Add(time.Second)
+	ctx := context.Background()
+	// b has to wait for a member that has installed the view.
+	if err := shadow.reconcile(ctx, f.net("b")); err == nil || shadow.data != nil {
+		t.Fatal("a member that holds nothing installed a view before anyone could give it the image", err)
+	}
+	if err := a.reconcile(ctx, f.net("a")); err != nil || !a.data.View.VersionEqual(&both.View) {
+		t.Fatal(err)
+	}
+	if err := shadow.reconcile(ctx, f.net("b")); err != nil || shadow.data == nil {
+		t.Fatal(err)
+	}
+	c := shadow.cells["x"]
+	if c == nil || !bytes.Equal(c.state.Value.Value, []byte("survived")) || c.state.ID != 1 {
+		t.Fatal("the image given to the new member lacks the data", c)
 	}
 }
 
@@ -475,25 +570,19 @@ func TestCoordinatorCrashCuts(t *testing.T) {
 					c.Deliver(packetTo(t, val, "c", Validate))
 				}
 			}
-			next := Roster{View: f.v.View, Members: map[string]string{"b": "b", "c": "c"}}
-			next.View.WithinCzarVersion++
+			next := f.later("b", "c")
 			b.Observe(next)
 			c.Observe(next)
 			f.now = next.View.CzarLeaseUntilTm
-			store := &memoryStore{cp: Checkpoint{Roster: f.v}, version: 1}
-			fetch := func(_ context.Context, id, name string, v tube.RMVersionTuple) (SnapshotReply, error) {
-				if id == "a" {
-					return SnapshotReply{}, ErrUnavailable
-				}
-				return f.nodes[id].snapshot(v), nil
-			}
 			for _, r := range []*Replica{b, c} {
-				if err := r.reconcile(context.Background(), store, fetch); err != nil {
+				if err := r.reconcile(context.Background(), f.net(r.id, "a")); err != nil {
 					t.Fatal(err)
 				}
-				v := next.View
-				v.CzarLeaseUntilTm = f.now.Add(time.Minute)
-				r.Renew(tube.OperatingLeaseRenewal{Vers: v, Until: v.CzarLeaseUntilTm})
+				f.lease(r, next)
+			}
+			// However far the write got, the survivors agree on the key.
+			if bs, cs := b.cells[q.Key], c.cells[q.Key]; (bs == nil) != (cs == nil) || bs != nil && !sameState(&bs.state, &cs.state) {
+				t.Fatalf("the survivors start the view with different states: %+v, %+v", bs, cs)
 			}
 			// Simulate a lost client response, then try the same ID at C.
 			// Packets emitted by A before the crash remain deliverable.

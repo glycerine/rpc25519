@@ -15,7 +15,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"math"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -249,5 +253,49 @@ func TestReviewH1_ReadNeverCollectsAnUpdateReceipt(t *testing.T) {
 	base := uint64(1)
 	if _, done, err := a.try(Request{Key: "k", ID: 9, Kind: Put, Write: Bytes("v2")}, &base); done {
 		t.Fatalf("an update with the ID of a parked read reply was answered with that reply (err=%v)", err)
+	}
+}
+
+// H11. Hermes keeps its recovery state in Raft: at every view change one
+// replica writes the state of every key, as one value, to a Tube table, and
+// every replica reads it back. Raft is for membership only. A data plane may
+// take the membership upcalls and operating grants from its RMember and must
+// not read or write a Tube key. ZeusDB had the same defect and has been
+// converted (Z8 in ../zeusdb/REVIEW.md); this test is red until Hermes is.
+func TestReviewH11_HermesCallsNoTubeKeyOperation(t *testing.T) {
+	forbidden := map[string]bool{
+		"Read": true, "Write": true, "CAS": true, "ReadKeyRange": true, "DeleteKey": true, "ShowKeys": true,
+		"MakeTable": true, "DeleteTable": true, "RenameTable": true, "CreateNewSession": true,
+		"GetPeerListFrom": true, "HelperFindLeader": true,
+	}
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, ".", func(f os.FileInfo) bool { return !strings.HasSuffix(f.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := 0
+	for _, pkg := range pkgs {
+		for name, file := range pkg.Files {
+			files++
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || !forbidden[sel.Sel.Name] {
+					return true
+				}
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "rand" {
+					return true // crypto/rand.Read
+				}
+				t.Errorf("%s: %s calls %s, a Tube key operation; Hermes must use Raft for membership only",
+					name, fset.Position(call.Pos()), sel.Sel.Name)
+				return true
+			})
+		}
+	}
+	if files < 5 {
+		t.Fatalf("looked at %d source files; the package was not found", files)
 	}
 }

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	rpc "github.com/glycerine/rpc25519"
 	"github.com/glycerine/rpc25519/tube"
+	"github.com/glycerine/rpc25519/tube/storesync"
 )
 
 // A member's application peer shares the Tube client's rpc25519 server.
@@ -17,19 +20,27 @@ import (
 // server address is reused. Each direction reuses its own outbound circuit.
 const servicePrefix = "hermes-"
 
-const snapshotOp = 3
-
 const (
 	deliverOp = iota + 7
 	tryOp
 	resultOp
 	pendingOp
-	snapshotReplyOp
 	revisionOp
 	conflictOp
 	unknownOp
 	rejectOp // the request itself is defective; its payload says why
+
+	// View changes (membership.go, dirsync.go).
+	reportOp // what a replica holds when a view change reaches it
+	imageOp  // one page of the image a view starts from
+	syncOp   // push your store directory to me
+	helloOp  // I have installed this view; have you?
+	replyOp  // the answer to one of the four above
 )
+
+// recoveryTimeout bounds a report, an image page or a greeting. They carry
+// more than a protocol message and are not retried within a call.
+const recoveryTimeout = 10 * time.Second
 
 const circuitTimeout = time.Second
 
@@ -49,6 +60,9 @@ type circuitPeer struct {
 type peerLink struct {
 	ready   chan struct{} // closed once the dial has either installed ckt or failed
 	ckt     *rpc.Circuit
+	client  *rpc.Client // the connection this link owns
+	ctx     context.Context
+	stop    context.CancelFunc
 	err     error
 	waiting sync.Map // request token -> chan *rpc.Fragment
 	// silentSince is when the oldest request since the peer last answered
@@ -132,6 +146,7 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 	var reply []byte
 	var err error
 	op := pendingOp
+	from := strings.TrimPrefix(c.RemoteServiceName, servicePrefix)
 	switch f.FragOp {
 	case deliverOp:
 		var m Message
@@ -167,14 +182,41 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 		if revision, ok := s.replica.revision(string(f.Payload)); ok {
 			op, reply = revisionOp, binary.BigEndian.AppendUint64(nil, revision)
 		}
-	case snapshotOp:
+	case reportOp:
+		var q ReportRequest
+		if tail, err := q.UnmarshalMsg(f.Payload); err != nil || len(tail) != 0 {
+			return false
+		}
+		if rep, ok := s.replica.report(from, q); ok {
+			op = replyOp
+			reply, err = rep.MarshalMsg(nil)
+		}
+	case imageOp:
+		var q ImageRequest
+		if tail, err := q.UnmarshalMsg(f.Payload); err != nil || len(tail) != 0 {
+			return false
+		}
+		if page, ok := s.replica.page(from, q); ok {
+			op = replyOp
+			reply, err = page.MarshalMsg(nil)
+		}
+	case syncOp:
+		var q SyncRequest
+		if tail, err := q.UnmarshalMsg(f.Payload); err != nil || len(tail) != 0 {
+			return false
+		}
+		if done, ok := p.give(from, q); ok {
+			op = replyOp
+			reply, err = done.MarshalMsg(nil)
+		}
+	case helloOp:
 		var v tube.RMVersionTuple
 		if tail, err := v.UnmarshalMsg(f.Payload); err != nil || len(tail) != 0 {
 			return false
 		}
-		snap := s.replica.snapshot(v)
-		op = snapshotReplyOp
-		reply, err = snap.MarshalMsg(nil)
+		if s.replica.greet(from, v) {
+			op = replyOp
+		}
 	default:
 		return false
 	}
@@ -211,12 +253,11 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 			return nil, errLinkDown
 		}
 	}
-	l = &peerLink{ready: make(chan struct{})}
+	life, stop := context.WithCancel(p.ctx)
+	l = &peerLink{ready: make(chan struct{}), ctx: life, stop: stop}
 	p.links[id] = l
 	p.mu.Unlock()
 
-	// Register the outbound circuit with the connection's send loop. When
-	// Tube closes an auto-client, that loop retires its circuits as well.
 	wait := circuitTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(deadline))
@@ -224,16 +265,74 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 	if wait <= 0 {
 		l.err = context.DeadlineExceeded
 	} else {
-		l.ckt, _, _, _, l.err = p.local.PeerAPI.StartRemotePeerAndGetCircuit(p.local, "hermes", "", nil,
-			servicePrefix+id, "", addr, wait, true, nil, true)
+		dialCtx, endDial := context.WithTimeout(life, wait)
+		l.ckt, l.client, l.err = p.dial(dialCtx, life, id, addr)
+		endDial()
 	}
 	if l.err != nil {
+		stop()
 		p.forget(id, l)
 	} else {
 		go p.readReplies(id, l)
 	}
 	close(l.ready)
 	return l, l.err
+}
+
+// Each outgoing circuit owns its physical client. The member's shared server
+// finds a connection to a peer by its address, and after that peer's process
+// has restarted it can find the dead connection of the earlier process: a
+// node that came back under its name could then not be reached at all. A
+// client dialed for this link reaches whoever listens there now, and closing
+// it disturbs nobody else, Tube's own circuits included.
+func (p *circuitPeer) dial(ctx, life context.Context, id, addr string) (*rpc.Circuit, *rpc.Client, error) {
+	endpoint, err := url.Parse(addr)
+	if err != nil || endpoint.Host == "" {
+		return nil, nil, errLinkDown
+	}
+	node := p.svc.member.TubeClient()
+	cfg := *node.Srv.GetConfig()
+	cfg.BaseServerName = p.local.BaseServerName
+	cfg.BaseServerAddr = node.Srv.LocalNetAddr().String()
+	cfg.ClientDialToHostPort = endpoint.Host
+	cfg.ConnectTimeout = circuitTimeout
+	cli, err := rpc.NewClient("hermes-"+rpc.NewCallID("peer"), &cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = cli.StartWithCtx(ctx); err != nil {
+		cli.Close()
+		return nil, nil, err
+	}
+	name := servicePrefix + p.svc.replica.id
+	if err = cli.PeerAPI.RegisterPeerServiceFunc(name, p.serve); err != nil {
+		cli.Close()
+		return nil, nil, err
+	}
+	local, err := cli.PeerAPI.StartLocalPeer(life, name, "", nil, p.local.PeerName, true)
+	if err != nil {
+		cli.Close()
+		return nil, nil, err
+	}
+	c, _, _, _, err := cli.PeerAPI.PreferExtantRemotePeerGetCircuit(ctx, local, "hermes", "", nil, servicePrefix+id, "", addr, circuitTimeout, nil, true)
+	if err != nil {
+		cli.Close()
+		return nil, nil, err
+	}
+	return c, cli, nil
+}
+
+// retireAbsent stops the links to incarnations that are no longer in the
+// roster, even if an idle connection never reports their departure.
+func (p *circuitPeer) retireAbsent(members map[string]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for id, l := range p.links {
+		if members[id] == "" {
+			delete(p.links, id)
+			l.stop()
+		}
+	}
 }
 
 func (p *circuitPeer) forget(id string, l *peerLink) {
@@ -247,6 +346,8 @@ func (p *circuitPeer) forget(id string, l *peerLink) {
 func (p *circuitPeer) readReplies(id string, l *peerLink) {
 	c := l.ckt
 	defer p.forget(id, l)
+	defer l.stop()
+	defer l.client.Close()
 	defer c.Close(nil)
 	for {
 		select {
@@ -265,7 +366,7 @@ func (p *circuitPeer) readReplies(id string, l *peerLink) {
 			return
 		case <-c.Halt.ReqStop.Chan:
 			return
-		case <-p.ctx.Done():
+		case <-l.ctx.Done():
 			return
 		}
 	}
@@ -367,18 +468,92 @@ func (p *circuitPeer) Call(ctx context.Context, addr, id string, q Request, base
 	return r, err == nil, err
 }
 
-func (p *circuitPeer) Snapshot(ctx context.Context, id, addr string, v tube.RMVersionTuple) (s SnapshotReply, err error) {
-	b, err := v.MarshalMsg(nil)
+// ask is a request of the view-change kind: it waits up to limit for its
+// answer, and a slow answer says nothing against the link, which also
+// carries the protocol's messages.
+func (p *circuitPeer) ask(ctx context.Context, limit time.Duration, addr, id string, op int, payload []byte) ([]byte, error) {
+	l, err := p.link(ctx, id, addr)
+	if err != nil {
+		return nil, err
+	}
+	token := rpc.NewCallID("")
+	ch := make(chan *rpc.Fragment, 1)
+	l.waiting.Store(token, ch)
+	defer l.waiting.Delete(token)
+	if err := sendFragment(l.ckt, op, token, payload); err != nil {
+		p.forget(id, l)
+		l.ckt.Close(err)
+		return nil, err
+	}
+	wait := time.NewTimer(limit)
+	defer wait.Stop()
+	select {
+	case f := <-ch:
+		if f.FragOp != replyOp {
+			return nil, ErrUnavailable
+		}
+		return f.Payload, nil
+	case <-wait.C:
+		return nil, context.DeadlineExceeded
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-l.ckt.Halt.ReqStop.Chan:
+		p.forget(id, l)
+		return nil, errLinkDown
+	case <-p.ctx.Done():
+		return nil, errLinkDown
+	}
+}
+
+func (p *circuitPeer) report(ctx context.Context, id, addr string, view tube.RMVersionTuple, keys []string) (rep Report, err error) {
+	q := ReportRequest{View: view, Keys: keys}
+	b, err := q.MarshalMsg(nil)
 	if err != nil {
 		return
 	}
-	f, err := p.request(ctx, addr, id, snapshotOp, b)
-	if err != nil {
+	if b, err = p.ask(ctx, recoveryTimeout, addr, id, reportOp, b); err != nil {
 		return
 	}
-	if f.FragOp != snapshotReplyOp {
-		return s, errors.New("unexpected Hermes snapshot fragment")
-	}
-	_, err = s.UnmarshalMsg(f.Payload)
+	_, err = rep.UnmarshalMsg(b)
 	return
+}
+
+// image copies the starting image of view from id, a page at a time.
+func (p *circuitPeer) image(ctx context.Context, id, addr string, view tube.RMVersionTuple) (map[string]*KeyState, error) {
+	return copyImage(view, func(q ImageRequest) (page ImagePage, err error) {
+		b, err := q.MarshalMsg(nil)
+		if err != nil {
+			return
+		}
+		if b, err = p.ask(ctx, recoveryTimeout, addr, id, imageOp, b); err != nil {
+			return
+		}
+		_, err = page.UnmarshalMsg(b)
+		return
+	})
+}
+
+func (p *circuitPeer) syncDir(ctx context.Context, id, addr string, view tube.RMVersionTuple, dir string) (int64, error) {
+	q := SyncRequest{View: view, Dir: dir}
+	b, err := q.MarshalMsg(nil)
+	if err != nil {
+		return 0, err
+	}
+	if b, err = p.ask(ctx, storesync.Timeout, addr, id, syncOp, b); err != nil {
+		return 0, err
+	}
+	var done SyncReply
+	_, err = done.UnmarshalMsg(b)
+	return done.Sent, err
+}
+
+// hello tells id that this replica has installed view and reports whether
+// id has too.
+func (p *circuitPeer) hello(ctx context.Context, id, addr string, view tube.RMVersionTuple) bool {
+	b, err := view.MarshalMsg(nil)
+	if err != nil {
+		return false
+	}
+	_, err = p.ask(ctx, circuitTimeout, addr, id, helloOp, b)
+	return err == nil
 }
