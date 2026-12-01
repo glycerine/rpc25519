@@ -109,7 +109,7 @@ func (s *shell) line(ctx context.Context, line string) (quit bool, err error) {
 	return false, nil
 }
 
-const rfc3339NanoTz0 = "2006-01-02 15:04:05.000000000Z07:00"
+const rfc3339NanoTz0 = "2006-01-02T15:04:05.000000000Z07:00"
 
 func format(v *dbclient.Record) string {
 	if v == nil {
