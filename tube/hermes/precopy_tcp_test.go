@@ -131,3 +131,93 @@ func TestPrecopyWithoutADisk(t *testing.T) {
 		t.Fatal("a pre-copy without a node name was accepted")
 	}
 }
+
+// A snapshot can keep the giver's database closed for a long time: where the
+// filesystem cannot clone, for as long as it takes to copy the store. The
+// giver answers nothing meanwhile, but it must keep its seat. An RMember
+// stops its heartbeats once ten of its grants have not been taken, which is
+// about ten seconds; the czar then drops the member, or, if the member is the
+// czar, its lease runs out. Here the database is closed for 25 seconds, in
+// real time. Without storesync.HoldUpcalls the roster changes under the
+// giver; with it, nothing but the wait is seen.
+func TestLongSnapshotKeepsTheGiverInTheRoster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("keeps a database closed for 25 seconds of real time")
+	}
+	base := t.TempDir()
+	t.Setenv("ZDB_PAXOS_DATA_DIR", base)
+	t.Setenv("RPC25519_SERVER_DATA_DIR", base)
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("HERMES_DATA_DIR", "")
+	cfg := tube.NewTubeConfigTest(3, t.Name(), false)
+	cluster, _, _, _ := tube.SetupTestClusterWithCustomConfig(cfg, t, 3, 0, 0)
+	t.Cleanup(cluster.Close)
+	config := func(i int) tube.TubeConfig {
+		memberCfg := *cfg
+		memberCfg.NoDisk = false
+		memberCfg.DataDir = filepath.Join(base, fmt.Sprintf("data-%d", i))
+		memberCfg.RpcCfg = cfg.RpcCfg.CloneForNewServer()
+		return memberCfg
+	}
+	start := func(i int) *Service {
+		s, stop := startMemberWithConfig(t, config(i), fmt.Sprintf("member-%d", i))
+		t.Cleanup(stop)
+		return s
+	}
+	id := uint64(0)
+	do := func(s *Service, q Request) Result {
+		t.Helper()
+		id++
+		q.ID = id
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+		got, err := s.Do(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	a := start(0)
+	waitInstalled(t, a, 1)
+	do(a, Request{Key: "k", Kind: Put, Write: Bytes(strings.Repeat("v", 64<<10))})
+	b := start(1)
+	waitInstalled(t, a, 2)
+	waitInstalled(t, b, 2)
+	before := a.replica.target()
+
+	const closed = 25 * time.Second
+	for _, s := range []*Service{a, b} {
+		s.replica.mu.Lock()
+		s.replica.whileClosed = func() { time.Sleep(closed) }
+		s.replica.mu.Unlock()
+	}
+	c := config(2)
+	c.MyName = "member-2"
+	c.PeerServiceName = tube.TUBE_CLIENT
+	c.ClockDriftBound = 500 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	stats, err := Precopy(ctx, t.Name(), &c, storesync.PrecopyConfig{Rounds: 1})
+	cancel()
+	if err != nil || len(stats.Rounds) != 1 {
+		t.Fatalf("pre-copy from a member whose snapshot takes long: %+v, %v", stats, err)
+	}
+	if paused := stats.Rounds[0].Snapshot.Paused; paused < closed {
+		t.Fatalf("the giver's database was closed for %v; the test meant %v", paused, closed)
+	}
+	// The roster is as it was, at both members, and stays so past the
+	// leases that would have run out.
+	time.Sleep(8 * time.Second)
+	for _, s := range []*Service{a, b} {
+		if after := s.replica.target(); !after.View.VersionEqual(&before.View) || len(after.Members) != 2 {
+			t.Fatalf("the roster at %s changed while a member's database was closed for a snapshot: %v with %d members, was %v",
+				s.replica.id, after.View.Short(), len(after.Members), before.View.Short())
+		}
+	}
+	// And the pair serves.
+	waitInstalled(t, a, 2)
+	waitInstalled(t, b, 2)
+	do(a, Request{Key: "after", Kind: Put, Write: Bytes("the long snapshot")})
+	if got := do(b, Request{Key: "after"}); got.Before == nil || string(got.Before.Value) != "the long snapshot" {
+		t.Fatal("the members do not serve after a long snapshot")
+	}
+}

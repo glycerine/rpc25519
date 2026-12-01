@@ -333,3 +333,64 @@ func TestPrecopySkipped(t *testing.T) {
 		}
 	})
 }
+
+// A snapshot can keep the giver's database closed for a long time: where the
+// filesystem cannot clone, for as long as it takes to copy the store. The
+// giver answers nothing meanwhile, but it must keep its seat. An RMember
+// stops its heartbeats once ten of its grants have not been taken, which is
+// about ten seconds; the czar then drops the member, or, if the member is the
+// czar, its lease runs out. Here the database is closed for a minute.
+// Without storesync.HoldUpcalls the roster changes under the giver; with it,
+// nothing but the wait is seen.
+func TestLongSnapshotKeepsTheGiverInTheRoster(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	synctest.Test(t, func(t *testing.T) {
+		h := newPrecopyHarness(t, 101, 833)
+		defer h.done()
+		a, stopA := h.start("a")
+		defer stopA()
+		waitRoster(t, a, 1)
+		mustTx(t, a, Transaction{txPut("k", strings.Repeat("v", 64<<10))})
+		b, stopB := h.start("b")
+		defer stopB()
+		waitRoster(t, a, 2)
+		waitRoster(t, b, 2)
+		view := func(s *Service) (v tube.RMVersionTuple, members int) {
+			_ = s.onLoop(t.Context(), func() {
+				if s.observed != nil {
+					v, members = s.observed.View, len(s.observed.Members)
+				}
+			})
+			return
+		}
+		before, _ := view(a)
+
+		const closed = time.Minute
+		for _, s := range []*Service{a, b} {
+			_ = s.onLoop(t.Context(), func() { s.whileClosed = func() { time.Sleep(closed) } })
+		}
+		stats, err := h.precopy("c", storesync.PrecopyConfig{Rounds: 1})
+		if err != nil || len(stats.Rounds) != 1 {
+			t.Fatalf("pre-copy from a member whose snapshot takes long: %+v, %v", stats, err)
+		}
+		if paused := stats.Rounds[0].Snapshot.Paused; paused < closed {
+			t.Fatalf("the giver's database was closed for %v; the test meant %v", paused, closed)
+		}
+		// The roster is as it was, at both members, and stays so past the
+		// leases that would have run out.
+		time.Sleep(20 * time.Second)
+		for _, s := range []*Service{a, b} {
+			if after, members := view(s); !after.VersionEqual(&before) || members != 2 {
+				t.Fatalf("the roster at %s changed while a member's database was closed for a snapshot: %v with %d members, was %v",
+					s.id, after.Short(), members, before.Short())
+			}
+		}
+		// And the pair serves.
+		waitRoster(t, a, 2)
+		waitRoster(t, b, 2)
+		mustTx(t, a, Transaction{txPut("after", "the long snapshot")})
+		if got := mustTx(t, b, Transaction{txGet("after")}); got.Before[0] == nil || string(got.Before[0].Val) != "the long snapshot" {
+			t.Fatal("the members do not serve after a long snapshot")
+		}
+	})
+}

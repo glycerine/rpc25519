@@ -306,6 +306,9 @@ type Replica struct {
 	// lastSnapshot is what the last pre-copy this replica gave cost it
 	// (precopy.go).
 	lastSnapshot storesync.SnapshotStats
+	// whileClosed, if set, runs while the database is closed for a
+	// snapshot. Tests use it to make a snapshot take long.
+	whileClosed func()
 }
 
 func NewReplica(incarnation string, drift time.Duration, now func() time.Time) (*Replica, error) {

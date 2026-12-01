@@ -16,6 +16,7 @@ import (
 	"time"
 
 	rpc "github.com/glycerine/rpc25519"
+	"github.com/glycerine/rpc25519/tube"
 )
 
 // rewrite changes a file where it is, as a database does: same name, same
@@ -100,7 +101,8 @@ func TestSnapshotIsIndependentOfTheStore(t *testing.T) {
 		}, func(int) int { return 0 }, 1},
 		{"a filesystem that clones", func(src, dst string) error {
 			asked++
-			return copyFile(src, dst, 0600)
+			_, err := copyFile(src, dst, 0600, time.Time{}, 0)
+			return err
 		}, func(files int) int { return files }, 3},
 	}
 	for _, mode := range modes {
@@ -112,7 +114,7 @@ func TestSnapshotIsIndependentOfTheStore(t *testing.T) {
 			write(t, filepath.Join(dir, "empty.lock"), "")
 			before := tree(t, dir)
 
-			snap, stats, err := Snapshot(dir)
+			snap, stats, err := Snapshot(dir, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -316,7 +318,7 @@ func (n *node) serve(t *testing.T, after func(k int)) *atomic.Int64 {
 	err := ServePrecopy(Source{Srv: n.srv, Base: "srv_" + n.id, Names: names, ID: n.id,
 		Snapshot: func(ctx context.Context) (string, SnapshotStats, error) {
 			start := time.Now()
-			snap, stats, err := Snapshot(n.dir)
+			snap, stats, err := Snapshot(n.dir, 0)
 			stats.Paused = time.Since(start)
 			if k := int(made.Add(1)); err == nil && after != nil {
 				after(k)
@@ -527,7 +529,7 @@ func TestFailedRoundKeepsTheEarlierPrecopy(t *testing.T) {
 			if refuse.Load() {
 				return "", SnapshotStats{}, fail
 			}
-			return Snapshot(g.dir)
+			return Snapshot(g.dir, 0)
 		}})
 	if err != nil {
 		t.Fatal(err)
@@ -572,7 +574,7 @@ func TestBusyGiverIsPassedOver(t *testing.T) {
 		Snapshot: func(ctx context.Context) (string, SnapshotStats, error) {
 			once.Do(func() { close(entered) })
 			<-release
-			return Snapshot(a.dir)
+			return Snapshot(a.dir, 0)
 		}})
 	if err != nil {
 		t.Fatal(err)
@@ -774,5 +776,208 @@ func TestSetPrecopy(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(dir + ".*"); len(left) != 1 || left[0] != dir+precopyMark {
 		t.Fatalf("a failed SetPrecopy left %v", left)
+	}
+}
+
+// cloning stands in for a filesystem that clones, and copying for one that
+// does not, whatever the tests run on.
+func cloning(t *testing.T, can bool) {
+	t.Helper()
+	native := reflink
+	t.Cleanup(func() { reflink = native })
+	reflink = nil
+	if can {
+		reflink = func(src, dst string) error {
+			_, err := copyFile(src, dst, 0600, time.Time{}, 0)
+			return err
+		}
+	}
+}
+
+// A member does not keep its database closed for longer than it allows. A
+// snapshot that has to copy and is not done in time is given up, and nothing
+// is left of it. Cloning is not subject to the limit: it does not take time.
+func TestSnapshotGivesUpAtItsLimit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "store")
+	fill(t, dir, 3, 4<<20, 71)
+	write(t, filepath.Join(dir, "sub", "small.db"), "x")
+
+	cloning(t, false)
+	snap, stats, err := Snapshot(dir, time.Nanosecond)
+	if !errors.Is(err, ErrSnapshotSlow) || snap != "" {
+		t.Fatalf("a copy with a nanosecond to finish gave %q, %v", snap, err)
+	}
+	if left, _ := filepath.Glob(dir + ".*"); len(left) != 0 {
+		t.Fatalf("a snapshot that was given up left %v", left)
+	}
+	// Given time, the same copy completes.
+	snap, stats, err = Snapshot(dir, time.Minute)
+	if err != nil || stats.Files != 4 || stats.Cloned != 0 {
+		t.Fatalf("a copy with a minute to finish: %+v, %v", stats, err)
+	}
+	if err := sameTree(tree(t, dir), tree(t, snap)); err != nil {
+		t.Fatal(err)
+	}
+	Discard(snap)
+
+	cloning(t, true)
+	snap, stats, err = Snapshot(dir, time.Nanosecond)
+	if err != nil || stats.Cloned != stats.Files {
+		t.Fatalf("clones under a limit: %+v, %v", stats, err)
+	}
+	Discard(snap)
+}
+
+// A member can tell, with its database open, how long a snapshot would keep
+// it closed: no time where the filesystem clones, and the time to copy the
+// store where it does not. Asking leaves nothing behind.
+func TestEstimateSnapshot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "store")
+	fill(t, dir, 3, 4<<20, 72)
+	write(t, filepath.Join(dir, "sub", "small.db"), "x")
+	const bytes = 3*4<<20 + 1
+
+	cloning(t, false)
+	need, stats, err := EstimateSnapshot(dir)
+	if err != nil || need <= 0 || stats.Files != 4 || stats.Bytes != bytes || stats.Cloned != 0 {
+		t.Fatalf("where files are copied: %v for %+v, %v", need, stats, err)
+	}
+	// The estimate is the store at the rate of the sample: of the order of
+	// what the copy then takes.
+	start := time.Now()
+	snap, _, err := Snapshot(dir, 0)
+	took := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Discard(snap)
+	t.Logf("estimated %v to copy %d bytes; the copy took %v", need, stats.Bytes, took)
+	if need > 100*took+time.Second || took > 100*need+time.Second {
+		t.Fatalf("estimated %v for a copy that took %v", need, took)
+	}
+
+	cloning(t, true)
+	need, stats, err = EstimateSnapshot(dir)
+	if err != nil || need != 0 || stats.Cloned != stats.Files || stats.Bytes != bytes {
+		t.Fatalf("where files are cloned: %v for %+v, %v", need, stats, err)
+	}
+	if left, _ := filepath.Glob(dir + ".*"); len(left) != 0 {
+		t.Fatalf("an estimate left %v", left)
+	}
+	if err := sameTree(tree(t, dir), tree(t, dir)); err != nil {
+		t.Fatal(err)
+	}
+
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.Mkdir(empty, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if need, stats, err := EstimateSnapshot(empty); err != nil || need != 0 || stats.Files != 0 {
+		t.Fatalf("an empty store: %v, %+v, %v", need, stats, err)
+	}
+	if _, _, err := EstimateSnapshot(filepath.Join(empty, "missing")); err == nil {
+		t.Fatal("a store that is not there was estimated")
+	}
+}
+
+// How many rounds a node makes follows what a snapshot costs the giver.
+// Where it clones, a snapshot is nearly free and further rounds leave less
+// for the view change. Where it copies, each round closes the giver's
+// database for as long as the copy takes, and one round is all, however much
+// has changed. A configured number of rounds is kept either way.
+func TestRoundsFollowTheCostOfASnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		clones bool
+		cfg    PrecopyConfig
+		want   int
+	}{
+		{"the giver clones", true, PrecopyConfig{Settle: 1}, 3},
+		{"the giver copies", false, PrecopyConfig{Settle: 1}, 1},
+		{"the giver copies and two rounds are asked for", false, PrecopyConfig{Rounds: 2, Settle: 1}, 2},
+		{"the giver clones and one round is asked for", true, PrecopyConfig{Rounds: 1, Settle: 1}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloning(t, tc.clones)
+			g, c := startNode(t, "giver"), startNode(t, "joiner")
+			fill(t, g.dir, 2, 128<<10, 81)
+			// Every snapshot is followed by more writes: no round settles.
+			made := g.serve(t, func(k int) {
+				rewrite(t, filepath.Join(g.dir, "file-0.db"), 0, noise(32<<10, uint64(90+k)))
+			})
+			stats, err := c.taker().Precopy(t.Context(), []Giver{g.giver()}, tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(stats.Rounds) != tc.want || int(made.Load()) != tc.want {
+				t.Fatalf("%d rounds, %d snapshots; want %d", len(stats.Rounds), made.Load(), tc.want)
+			}
+			if first := stats.Rounds[0].Snapshot; (first.Cloned == first.Files) != tc.clones {
+				t.Fatalf("the first snapshot: %+v", first)
+			}
+		})
+	}
+}
+
+// An RMember stops its heartbeats when ten of its grants or upcalls have not
+// been taken. While a data plane's database is closed for a snapshot it
+// takes none, so they are held for it: the member can go on publishing for
+// as long as that lasts, and the data plane gets them all afterwards.
+func TestHoldUpcallsKeepsTheMemberPublishing(t *testing.T) {
+	m := &tube.RMember{
+		OperatingLeaseRenewCh:    make(chan tube.OperatingLeaseRenewal, 10),
+		UpcallMembershipChangeCh: make(chan *tube.PingReply, 10),
+	}
+	publish := func(n int) (blocked bool) {
+		for i := range n {
+			select {
+			case m.OperatingLeaseRenewCh <- tube.OperatingLeaseRenewal{Vers: tube.RMVersionTuple{LeaseUpdateCounter: int64(i)}}:
+			case <-time.After(2 * time.Second):
+				return true
+			}
+			select {
+			case m.UpcallMembershipChangeCh <- &tube.PingReply{CallFrom: fmt.Sprint(i)}:
+			case <-time.After(2 * time.Second):
+				return true
+			}
+		}
+		return false
+	}
+	release := HoldUpcalls(m)
+	if publish(200) {
+		t.Fatal("the member blocked while its upcalls were held")
+	}
+	held := release()
+	if again := release(); len(again.Grants) != len(held.Grants) {
+		t.Fatal("a second release lost what was held")
+	}
+	// What the holder had not yet taken is still in the channels, for the
+	// data plane to take as it always does. Nothing is lost and nothing is
+	// out of order.
+	grants, rosters := held.Grants, held.Rosters
+	for len(m.OperatingLeaseRenewCh) > 0 {
+		grants = append(grants, <-m.OperatingLeaseRenewCh)
+	}
+	for len(m.UpcallMembershipChangeCh) > 0 {
+		rosters = append(rosters, <-m.UpcallMembershipChangeCh)
+	}
+	if len(grants) != 200 || len(rosters) != 200 {
+		t.Fatalf("%d grants and %d upcalls of 200 each; %d and %d were held", len(grants), len(rosters), len(held.Grants), len(held.Rosters))
+	}
+	if len(held.Grants) < 180 || len(held.Rosters) < 180 {
+		t.Fatalf("only %d grants and %d upcalls were held", len(held.Grants), len(held.Rosters))
+	}
+	for i := range 200 {
+		if grants[i].Vers.LeaseUpdateCounter != int64(i) || rosters[i].CallFrom != fmt.Sprint(i) {
+			t.Fatalf("out of order at %d", i)
+		}
+	}
+	// Released, the channels are the data plane's again: nothing takes
+	// from them behind its back.
+	if publish(10) {
+		t.Fatal("the member blocked on empty channels")
+	}
+	if len(m.OperatingLeaseRenewCh) != 10 || len(m.UpcallMembershipChangeCh) != 10 {
+		t.Fatalf("after the release something took %d grants and %d upcalls", 10-len(m.OperatingLeaseRenewCh), 10-len(m.UpcallMembershipChangeCh))
 	}
 }

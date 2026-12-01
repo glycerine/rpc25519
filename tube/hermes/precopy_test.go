@@ -101,7 +101,7 @@ func TestSnapshotIsACompleteDatabaseOfOneMoment(t *testing.T) {
 	diskOp(t, r, Request{Key: "counter", ID: id, Kind: FetchAdd, Write: &Value{Value: []byte{9}}})
 	at := accepted(r)
 
-	snap, stats, err := r.snapshot()
+	snap, stats, err := r.snapshot(0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestSnapshotsWhileTheMemberTakesWrites(t *testing.T) {
 		for w := range writers {
 			before[w] = acked[w].Load()
 		}
-		snap, stats, err := r.snapshot()
+		snap, stats, err := r.snapshot(0)
 		if err != nil {
 			t.Fatalf("snapshot %d: %v", round, err)
 		}
@@ -260,7 +260,7 @@ func TestSnapshotRefused(t *testing.T) {
 	now := time.Unix(100, 0)
 	refused := func(t *testing.T, r *Replica, dir string) {
 		t.Helper()
-		snap, _, err := r.snapshot()
+		snap, _, err := r.snapshot(0)
 		if !errors.Is(err, ErrUnavailable) || snap != "" {
 			t.Fatalf("snapshot gave %q, %v; want a refusal", snap, err)
 		}
@@ -322,7 +322,7 @@ func TestPrecopyGiverIsAskedFirst(t *testing.T) {
 	// Make a pre-copy the way a round leaves one.
 	now := time.Unix(100, 0)
 	r := servingAlone(t, dir, "c", &now)
-	snap, _, err := r.snapshot()
+	snap, _, err := r.snapshot(0)
 	if err != nil {
 		t.Fatal(err)
 	}

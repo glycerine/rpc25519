@@ -83,7 +83,7 @@ func BenchmarkSnapshotPause(b *testing.B) {
 				t0 := time.Now()
 				r.disk.suspend()
 				t1 := time.Now()
-				snap, got, err := storesync.Snapshot(r.disk.path)
+				snap, got, err := storesync.Snapshot(r.disk.path, 0)
 				t2 := time.Now()
 				rerr := r.disk.resume()
 				t3 := time.Now()

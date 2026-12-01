@@ -94,8 +94,8 @@ var reflink func(src, dst string) error
 // is a copy-on-write clone. A clone is tried first; a plain copy is the
 // fallback on every system: where there is no call to clone with, and where
 // the filesystem refuses it. canClone remembers a refusal, so that the next
-// file is not asked for.
-func snapshotFile(src, dst string, mode fs.FileMode, canClone *bool) (cloned bool, err error) {
+// file is not asked for. A copy stops at the deadline, if there is one.
+func snapshotFile(src, dst string, mode fs.FileMode, canClone *bool, deadline time.Time) (cloned bool, err error) {
 	if *canClone && reflink != nil {
 		if reflink(src, dst) == nil {
 			return true, nil
@@ -103,8 +103,22 @@ func snapshotFile(src, dst string, mode fs.FileMode, canClone *bool) (cloned boo
 		*canClone = false
 		os.Remove(dst) // whatever the refused clone left
 	}
-	return false, copyFile(src, dst, mode)
+	_, err = copyFile(src, dst, mode, deadline, 0)
+	return false, err
 }
+
+// ErrSnapshotSlow says that a snapshot was not made, or was given up,
+// because making it would have kept the database closed for longer than the
+// member allows. That happens only where the filesystem cannot clone and
+// the store is large.
+var ErrSnapshotSlow = errors.New("a snapshot would keep the database closed for too long")
+
+// DefaultSnapshotLimit is how long a member lets a snapshot take unless it
+// is configured otherwise. Cloning takes milliseconds whatever the size, so
+// the limit only ever stops a copy. A member whose database is closed for
+// this long answers nothing meanwhile, and every write in its tablespace
+// waits for it.
+const DefaultSnapshotLimit = 5 * time.Second
 
 // Snapshot makes a directory beside dir that holds an independent copy of
 // each of dir's files, and returns its path. The caller has closed whatever
@@ -114,35 +128,29 @@ func snapshotFile(src, dst string, mode fs.FileMode, canClone *bool) (cloned boo
 // A file is cloned where the filesystem can do that and copied where it
 // cannot. It is never hard-linked, as Stage does: a database rewrites its
 // files in place, and a second name for the same file would change with it.
-func Snapshot(dir string) (snap string, stats SnapshotStats, err error) {
+//
+// If limit is positive and the snapshot is not complete after that long, it
+// is given up and removed, and the error is ErrSnapshotSlow. EstimateSnapshot
+// says beforehand, without anything being closed, whether that will happen.
+func Snapshot(dir string, limit time.Duration) (snap string, stats SnapshotStats, err error) {
 	dir = filepath.Clean(dir)
 	snap = dir + snapshotMark + rpc.NewCryRandSuffix()
 	if err = os.Mkdir(snap, 0700); err != nil {
 		return "", stats, err
 	}
+	var deadline time.Time
+	if limit > 0 {
+		deadline = time.Now().Add(limit)
+	}
 	canClone := true
-	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil || rel == "." {
-			return err
-		}
+	err = eachFile(dir, func(rel string, info fs.FileInfo) error {
 		to := filepath.Join(snap, rel)
-		if d.IsDir() {
+		if info.IsDir() {
 			return os.Mkdir(to, 0700)
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
 		}
 		stats.Files++
 		stats.Bytes += info.Size()
-		cloned, err := snapshotFile(path, to, info.Mode().Perm(), &canClone)
+		cloned, err := snapshotFile(filepath.Join(dir, rel), to, info.Mode().Perm(), &canClone, deadline)
 		if cloned {
 			stats.Cloned++
 		}
@@ -150,26 +158,128 @@ func Snapshot(dir string) (snap string, stats SnapshotStats, err error) {
 	})
 	if err != nil {
 		os.RemoveAll(snap)
+		if errors.Is(err, ErrSnapshotSlow) {
+			err = fmt.Errorf("%w: the store's files could not be copied within %v", ErrSnapshotSlow, limit)
+		}
 		return "", stats, err
 	}
 	return snap, stats, nil
 }
 
-func copyFile(src, dst string, mode fs.FileMode) error {
+// eachFile calls fn for every directory and regular file under dir, parents
+// first, with its path relative to dir.
+func eachFile(dir string, fn func(rel string, info fs.FileInfo) error) error {
+	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil || rel == "." {
+			return err
+		}
+		if !d.IsDir() && !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return fn(rel, info)
+	})
+}
+
+// copyBlock is how much of a file is copied between looks at the clock.
+const copyBlock = 8 << 20
+
+// copyFile copies src to dst, which must not exist. With a deadline, it
+// stops when the deadline has passed and reports ErrSnapshotSlow. With a
+// positive most, it copies no more than that many bytes. It returns the
+// bytes copied.
+func copyFile(src, dst string, mode fs.FileMode, deadline time.Time, most int64) (int64, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer in.Close()
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err = io.Copy(out, in); err != nil {
-		out.Close()
-		return err
+	var done int64
+	for err == nil && (most <= 0 || done < most) {
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			err = ErrSnapshotSlow
+			break
+		}
+		var n int64
+		n, err = io.CopyN(out, in, copyBlock)
+		done += n
 	}
-	return out.Close()
+	if err == io.EOF {
+		err = nil
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return done, err
+}
+
+// probeBytes is how much of a store EstimateSnapshot copies to find out how
+// fast the disk copies.
+const probeBytes = 64 << 20
+
+// EstimateSnapshot says how long Snapshot would take for dir, and what it
+// would hold, without making one and with nothing closed: zero if the
+// filesystem clones (stats.Cloned is then stats.Files), and otherwise the
+// time to copy the store, at the rate at which a sample of its largest file
+// was just copied. A member asks before it closes its database, and does
+// not close it for a snapshot that it would have to give up.
+//
+// The files may be written to meanwhile. Only their sizes and the speed of
+// the disk are of interest.
+func EstimateSnapshot(dir string) (est time.Duration, stats SnapshotStats, err error) {
+	dir = filepath.Clean(dir)
+	var largest string
+	var size int64
+	var mode fs.FileMode
+	err = eachFile(dir, func(rel string, info fs.FileInfo) error {
+		if info.IsDir() {
+			return nil
+		}
+		stats.Files++
+		stats.Bytes += info.Size()
+		if largest == "" || info.Size() > size {
+			largest, size, mode = filepath.Join(dir, rel), info.Size(), info.Mode().Perm()
+		}
+		return nil
+	})
+	if err != nil || stats.Files == 0 {
+		return 0, stats, err
+	}
+	// Beside the store, as the snapshot will be: the same filesystem.
+	probe := dir + snapshotMark + "probe-" + rpc.NewCryRandSuffix()
+	if err = os.Mkdir(probe, 0700); err != nil {
+		return 0, stats, err
+	}
+	defer os.RemoveAll(probe)
+	sample := filepath.Join(probe, "sample")
+	if reflink != nil {
+		if reflink(largest, sample) == nil {
+			stats.Cloned = stats.Files
+			return 0, stats, nil
+		}
+		os.Remove(sample)
+	}
+	start := time.Now()
+	n, err := copyFile(largest, sample, mode, time.Time{}, probeBytes)
+	took := time.Since(start)
+	if err != nil {
+		return 0, stats, err
+	}
+	if n == 0 || took <= 0 {
+		return 0, stats, nil // nothing to copy to speak of
+	}
+	return time.Duration(float64(took) * float64(stats.Bytes) / float64(n)), stats, nil
 }
 
 // linkTree gives every file under from a second name under to, which exists
@@ -424,8 +534,14 @@ type Giver struct {
 // PrecopyConfig says when a node has pre-copied enough to join.
 type PrecopyConfig struct {
 	// Rounds bounds the number of pushes. The first sends the whole store,
-	// and each later one what changed during the one before. Each costs the
-	// giver a snapshot. Zero means three.
+	// and each later one what changed during the one before, so that less
+	// is left for the view change. Each costs the giver a snapshot.
+	//
+	// Zero lets the first round decide. If the giver cloned its files, a
+	// snapshot costs it next to nothing, and there are up to three rounds.
+	// If it had to copy them, its database was closed for as long as the
+	// copy took, and one round is all: another would close it for as long
+	// again, to save the view change less than that.
 	Rounds int
 	// Settle ends the pre-copy after a round that sent no more than this
 	// many bytes: the node is as close as another round would leave it.
@@ -433,14 +549,22 @@ type PrecopyConfig struct {
 	Settle int64
 }
 
-func (cfg PrecopyConfig) withDefaults() PrecopyConfig {
-	if cfg.Rounds <= 0 {
-		cfg.Rounds = 3
+// rounds is how many rounds to make in all, given the first.
+func (cfg PrecopyConfig) rounds(first PrecopyRound) int {
+	switch {
+	case cfg.Rounds > 0:
+		return cfg.Rounds
+	case first.Snapshot.Cloned < first.Snapshot.Files:
+		return 1
 	}
+	return 3
+}
+
+func (cfg PrecopyConfig) settle() int64 {
 	if cfg.Settle <= 0 {
-		cfg.Settle = 16 << 20
+		return 16 << 20
 	}
-	return cfg
+	return cfg.Settle
 }
 
 // PrecopyRound describes one push.
@@ -484,7 +608,6 @@ type Taker struct {
 // A round that fails leaves the pre-copy of the round before. If no giver
 // completes a round, Precopy says so and what earlier rounds brought stays.
 func (t Taker) Precopy(ctx context.Context, givers []Giver, cfg PrecopyConfig) (stats PrecopyStats, err error) {
-	cfg = cfg.withDefaults()
 	if t.Srv == nil || t.ID == "" || t.Addr == "" || t.Names.Sync == "" || t.Names.Precopy == "" || !filepath.IsAbs(t.Dir) {
 		return stats, errors.New("invalid pre-copy taker")
 	}
@@ -509,7 +632,7 @@ func (t Taker) Precopy(ctx context.Context, givers []Giver, cfg PrecopyConfig) (
 			}
 		}
 	}
-	for len(stats.Rounds) < cfg.Rounds {
+	for most := 1; len(stats.Rounds) < most; {
 		var round PrecopyRound
 		var failed []string
 		done := false
@@ -528,9 +651,10 @@ func (t Taker) Precopy(ctx context.Context, givers []Giver, cfg PrecopyConfig) (
 			return stats, fmt.Errorf("no member gave a pre-copy (%s)", strings.Join(failed, "; "))
 		}
 		stats.Rounds = append(stats.Rounds, round)
-		if round.Sent <= cfg.Settle {
+		if round.Sent <= cfg.settle() {
 			break
 		}
+		most = cfg.rounds(stats.Rounds[0])
 	}
 	return stats, nil
 }

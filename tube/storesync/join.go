@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"sync"
 
 	"github.com/glycerine/rpc25519/tube"
 )
@@ -121,4 +122,48 @@ func serverURL(peer string) (string, error) {
 		return "", errors.New("invalid Tube peer URL " + peer)
 	}
 	return u.Scheme + "://" + u.Host, nil
+}
+
+// Upcalls are what an RMember published while its data plane could not take
+// it, in the order they came.
+type Upcalls struct {
+	Grants  []tube.OperatingLeaseRenewal
+	Rosters []*tube.PingReply
+}
+
+// HoldUpcalls takes the member's operating grants and membership upcalls
+// off its channels until the returned function is called, which returns
+// them. A data plane calls it around the time its database is closed for a
+// snapshot, and then handles what was held as if it had just arrived.
+//
+// It is for the member's sake. An RMember publishes grants and upcalls on
+// channels of ten, from the goroutine that also sends its heartbeats. A data
+// plane that takes none for ten heartbeats stops that goroutine, and the
+// czar then drops the member (or, if the member is the czar, its lease runs
+// out). A snapshot that has to copy a large store can take that long. The
+// member is not stuck; it is giving a pre-copy, and must keep its seat.
+func HoldUpcalls(m *tube.RMember) (release func() Upcalls) {
+	var held Upcalls
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case g := <-m.OperatingLeaseRenewCh:
+				held.Grants = append(held.Grants, g)
+			case u := <-m.UpcallMembershipChangeCh:
+				held.Rosters = append(held.Rosters, u)
+			case <-stop:
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	return func() Upcalls {
+		once.Do(func() {
+			close(stop)
+			<-done
+		})
+		return held
+	}
 }

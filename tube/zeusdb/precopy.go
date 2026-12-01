@@ -2,6 +2,7 @@ package zeusdb
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -39,25 +40,55 @@ func Precopy(ctx context.Context, tableSpace string, cfg *tube.TubeConfig, pc st
 // snapshot makes a still and complete copy of this member's store
 // directory, beside it, and returns its path. The caller removes it.
 //
-// It runs on the event loop, which is the only thing that touches the
-// store. The database is closed for as long as the snapshot takes, so
+// The database is closed on the event loop, which is the only thing that
+// touches the store, and stays closed for as long as the snapshot takes. So
 // nothing reaches the store meanwhile and nothing is refused: packets and
 // calls wait for the loop, as they do behind one another, and the other
-// members wait for this one's acknowledgements. How long depends on whether
-// the filesystem can clone a file; see storesync.Snapshot.
+// members wait for this one's acknowledgements.
 //
-// A member gives one while it runs a view, whatever it has accepted in it:
-// the pre-copy is only what a later push starts from.
+// How long depends on whether the filesystem can clone a file; see
+// storesync.Snapshot. s.snapshotLimit, if positive, is the longest the
+// snapshot may take. Where the files have to be copied and that would take
+// longer, the member finds out beforehand, with its database open, and
+// refuses with storesync.ErrSnapshotSlow.
+//
+// While the loop is busy it takes no grant and no membership upcall, and an
+// RMember whose upcalls are not taken stops its heartbeats
+// (storesync.HoldUpcalls). So they are held aside and handled once the
+// database is open again.
+//
+// A member gives a snapshot while it runs a view, whatever it has accepted
+// in it: the pre-copy is only what a later push starts from.
 func (s *Service) snapshot(ctx context.Context) (snap string, stats storesync.SnapshotStats, err error) {
+	var path string
+	if lerr := s.onLoop(ctx, func() { path, _ = s.snapshotPath() }); lerr != nil {
+		return "", stats, lerr
+	}
+	if path == "" {
+		return "", stats, ErrUnavailable
+	}
+	if s.snapshotLimit > 0 {
+		need, pre, eerr := storesync.EstimateSnapshot(path)
+		if eerr != nil {
+			return "", pre, eerr
+		}
+		if need > s.snapshotLimit {
+			return "", pre, fmt.Errorf("%w: this filesystem cannot clone files, and copying the %d bytes of the store would take about %v; the limit is %v",
+				storesync.ErrSnapshotSlow, pre.Bytes, need.Round(time.Millisecond), s.snapshotLimit)
+		}
+	}
+	release := storesync.HoldUpcalls(s.member)
 	err = ErrUnavailable
-	if lerr := s.onLoop(ctx, func() {
-		if s.m == nil || s.fatal() != nil || s.giving || s.taking != nil ||
-			s.disk == nil || !s.disk.onDisk() || s.disk.db == nil {
+	lerr := s.onLoop(ctx, func() {
+		if now, ok := s.snapshotPath(); !ok || now != path {
 			return
 		}
 		start := time.Now()
 		s.disk.suspend()
-		snap, stats, err = storesync.Snapshot(s.disk.path)
+		if s.whileClosed != nil {
+			s.whileClosed()
+		}
+		snap, stats, err = storesync.Snapshot(path, s.snapshotLimit)
 		if rerr := s.disk.resume(); rerr != nil {
 			storesync.Discard(snap)
 			snap, err = "", rerr
@@ -65,11 +96,35 @@ func (s *Service) snapshot(ctx context.Context) (snap string, stats storesync.Sn
 			return
 		}
 		stats.Paused = time.Since(start)
-		s.lastSnapshot = stats
-	}); lerr != nil {
+		if err == nil {
+			s.lastSnapshot = stats
+		}
+	})
+	held := release()
+	// The loop must be given what was held even while shutting down is
+	// under way; if it has ended, nobody needs it.
+	_ = s.onLoop(context.Background(), func() {
+		for _, u := range held.Rosters {
+			s.takeUpcall(u)
+		}
+		for _, g := range held.Grants {
+			s.takeGrant(g)
+		}
+	})
+	if lerr != nil {
 		return "", stats, lerr
 	}
 	return snap, stats, err
+}
+
+// snapshotPath runs on the event loop. It returns the store directory if
+// this member can close its database for a snapshot now.
+func (s *Service) snapshotPath() (string, bool) {
+	if s.m == nil || s.fatal() != nil || s.giving || s.taking != nil ||
+		s.disk == nil || !s.disk.onDisk() || s.disk.db == nil {
+		return "", false
+	}
+	return s.disk.path, true
 }
 
 // servePrecopy registers this member to give pre-copies of its store
