@@ -19477,11 +19477,19 @@ func (s *TubeNode) updateLeaderNameFromAckMsg(ackMsg *rpc.Message) {
 	}
 }
 
-// external;
-// called by czar.go when notCzar just a regular member TUBE_CLIENT.
-// we want to close all those un-used connections to the leader
-// and only re-open if an when they are needed (should be
-// rarely unless we have a machine or process crash).
+// closeAutoClientSockets closes the connections this Tube client holds to
+// the Raft nodes, so that leader discovery starts again from fresh ones. The
+// czar loop calls it when discovery fails or reports a changing leader, and
+// at no other time: a member keeps its Raft connections for as long as it
+// lives. It needs the one to the leader to elect a new czar when the current
+// one is lost, and a data plane on the same node reads and writes its
+// activation record through it. The others are spares that cost a Raft node
+// one idle socket each.
+//
+// This used to run from the member heartbeat as well, once a second, to save
+// file handles on the Raft cluster, and it closed every auto-client on the
+// server. That took the Raft connection away from whatever was using it, and
+// took down other services' links too; see autoClientIsToRaftNode.
 func (s *TubeNode) closeAutoClientSockets() {
 	if s.cfg.PeerServiceName == TUBE_REPLICA {
 		return // ignore, only for clients
@@ -19515,8 +19523,44 @@ func (s *TubeNode) handleCloseAutoClientSockets() {
 	autoCli, _ := s.Srv.AutoClients()
 	//vv("%v handleCloseAutoClientSockets top; len(autoCli)=%v", s.me(), len(autoCli))
 	for _, cli := range autoCli {
-		cli.Close()
+		if s.autoClientIsToRaftNode(cli.RemoteAddr()) {
+			cli.Close()
+		}
 	}
+}
+
+// autoClientIsToRaftNode reports whether an auto-client of our rpc25519
+// server, identified by its remote address, is a connection this Tube client
+// opened toward a configured Raft node. Only those are ours to close. The
+// same server carries other peer services' circuits: a Hermes replica's
+// replication links are auto-clients on it too, and closing every auto-client
+// dropped whatever was in flight on them.
+//
+// An address that is written differently in the configuration than the
+// socket reports it (a host name against an IP, say) is not matched. That
+// errs on the side of leaving a connection open.
+func (s *TubeNode) autoClientIsToRaftNode(remoteAddr string) bool {
+	remote := addrHost(remoteAddr)
+	if remote == "" {
+		return false
+	}
+	for _, addr := range s.cfg.Node2Addr {
+		if addrHost(FixAddrPrefix(addr)) == remote {
+			return true
+		}
+	}
+	return false
+}
+
+// addrHost is the host:port (or simnet host name) of an address. Node2Addr
+// holds full peer URLs such as tcp://127.0.0.1:7000/tube-replica/<peerID>,
+// while a connection reports only tcp://127.0.0.1:7000.
+func addrHost(addr string) string {
+	rest := removeTcp(addr)
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[:i]
+	}
+	return rest
 }
 
 func (s *TubeNode) quickWhoWeKnow() (r string) {

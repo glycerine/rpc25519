@@ -47,7 +47,7 @@ Every finding above has been fixed, and the legacy formats are gone (S1). H2 to 
 | H8 | `Run`'s cleanup requests the member to stop; a malformed upcall is skipped instead of ending `Run` | `service.go` |
 | H9 | A link is retired when the peer has left requests unanswered for `circuitTimeout`, tracked per link, not when one caller's deadline passes | `circuit.go` |
 | H10 | `tubeStore.Load` probes each voter with its own bound, as ZeusDB does | `membership.go` |
-| T1 | The single-shot call is retried; the transport reports `errLinkDown` instead of `ErrUnavailable` | `tube_test.go`, `circuit.go` |
+| T1 | Root cause fixed: the member heartbeat no longer closes any connection; a member keeps its Raft connections, and the discovery restart closes only connections to Raft nodes (see T1). The single-shot call is also retried, and the transport reports `errLinkDown` instead of `ErrUnavailable` | `../tube.go`, `../czar.go`, `tube_test.go`, `circuit.go` |
 | S1 | All readers for earlier disk, checkpoint and snapshot formats removed, with no backwards compatibility, as you directed. `wire_gen.go` regenerated with greenpack. `TestReplayPreservesPriorCASDecision`, `TestReadOriginalCheckpoint` and `TestCompactLegacyDiskAndCheckpoint` deleted; the helper in `TestYogaDBReplaceHistory` builds its states directly. README updated | `replica.go`, `storage.go`, `membership.go`, `circuit.go`, `wire.go`, `wire_gen.go` |
 | S3 | Done along the way: `Replica.validated` is the one place a cell becomes Valid | `replica.go` |
 
@@ -65,7 +65,7 @@ Not done, on purpose:
 - The simplifications S2 and S4 to S9. They are refactors better reviewed on their own.
 - H6 is the latch only. Anchoring the deadline to the monotonic clock is still worth doing.
 - H5 reclaims cells but `Tick` still sorts all of them; the work set in S5 is the follow-up.
-- The two open questions under T1 (what halts the circuit, and what state leaks between synctest tests) are still open. The retry removes the symptom.
+- After a discovery restart (leader lost or changing) a Tube client operation still fails with "no leader known" until the caller rediscovers the leader; H10's per-voter probe does that for the manifest. Making the Tube client rediscover by itself would remove that fallback from Hermes and ZeusDB. It is a change inside `tube.go`'s client path that I have not made.
 
 ## Findings
 
@@ -275,7 +275,39 @@ superseded forwarded CAS returned replica has no active leased data view
 
 I tagged each `ErrUnavailable` return in `circuit.go` using a build overlay (no source change). The failing one is `circuit.go:309`: the outbound circuit B→C was halted while the request was waiting. The test makes a single `transport.Call` right after a czar change and a Raft leader stop and expects a definitive answer. Production callers go through `Service.do`, which retries, so the visible failure is a test defect.
 
-Two things remain open. I did not identify what halts the circuit at that moment; the comment at `circuit.go:209-210` says Tube closing an auto-client retires the circuits on it, which fits. And I did not find why a preceding synctest test raises the rate from about 1% to about 40%. That points at process-global state surviving between tests (in rpc25519, simnet or Tube rather than in Hermes, whose only global is `attachedMembers`), and it is worth an hour of someone's time because the same leak could be hiding in the simnet fault campaigns.
+**Root cause, found afterwards.** The halt reason on the pre-fix tree is always `conn shut: c.halt.ReqStop.Chan`: the local rpc25519 client was closed. The closer is Tube. In the non-czar branch of the RMember loop, after every successful heartbeat ping (once a second), `czar.go` called `cli.closeAutoClientSockets()`, and `TubeNode.handleCloseAutoClientSockets` closed every auto-client connection on the member's rpc25519 server. Hermes' outbound circuits are auto-clients on that same server. So every second each non-czar replica lost all its outbound links: whatever INV, ACK, VAL or forwarded request was in flight was dropped and left to the retry timer, and the next send paid for a dial. The flaky call was a request in flight at that instant. ZeusDB was spared only because it dials its own client per link.
+
+The same call also closed the member's connections to the Raft cluster while they were in use. A replica waiting out a handoff rereads the activation record on every retry tick, so once a second its read found the connection gone ("no leader known"), redialed every voter, and lost the connection again at the next heartbeat. A settled non-czar member held no connection to Raft at all, the leader's included, so the first thing it had to do when the czar died was rediscover the leader.
+
+**Why the call existed, and why it is gone.** It was added on 2026-01-26 "to save file handles on the raft cluster", made once-per-member on 01-30, and made unconditional later that day because the connections kept coming back. They came back because they are used. I measured what leaving them open costs, with three members on a three-node Raft cluster (`leader` is node 0; times are simulated):
+
+| Variant | Raft connections per member (czar, other, other) | Member connections held at each Raft node | Goroutines, whole simulation | Czar and Raft leader lost together: survivors serving after |
+| --- | --- | --- | ---: | ---: |
+| As found (every heartbeat, every auto-client) | 3, 0, 0 | 1, 1, 1 | 91 | 16.4 to 16.5 s |
+| Keep only the leader's, close idle spares | 3, 1, 1 | 3, 1, 1 | 109 | 15.15 s |
+| Never close (the fix) | 3, 3, 3 | 3, 3, 3 | 125 | 15.15 s |
+
+Four seeds each, identical within a variant except as shown. What this says:
+
+- The number of connections is bounded. rpc25519 keeps one auto-client per destination address, so a member holds at most one connection per Raft node. Nothing accumulates across leader changes or czar changes (still 3 per survivor 30 s after the failover).
+- An open connection costs the Raft node one file descriptor and two goroutines (four goroutines per connection across both ends in the table), and carries no traffic while idle.
+- The czar was never in the branch that closed, so it always kept all three. The saving was only ever the non-czar members' connections.
+- Closing bought nothing measurable and cost 1.3 s on a correlated failover, plus the two bugs above.
+
+So the heartbeat no longer closes anything, and a member keeps its Raft connections for as long as it lives. Housekeeping does not belong on a one-second heartbeat in any case. If file handles on the Raft nodes ever do matter (thousands of members), the place to save them is leader discovery, which is the only thing that opens the spares: `HelperFindLeader` already drops the circuits to non-leaders (`KEEP_CKT_ONLY_IF_LEADER`) and could drop their sockets at the same moment, once, with the leader known.
+
+What remains of the mechanism, in `tube.go`: `closeAutoClientSockets` is still called from the two places in the czar loop that restart leader discovery after it fails or reports a changing leader (from commit `ddfefc8c`, "member seem stable under raft leader change"). It now closes only connections to configured Raft nodes (`autoClientIsToRaftNode`, compared by host because `Node2Addr` holds full peer URLs), so a discovery restart cannot take down another service's links either.
+
+Red tests, all green now:
+
+- `TestReviewT1_MemberHeartbeatMustNotCloseHermesCircuits`: a Hermes link survives the member's heartbeats.
+- `TestReviewT1_HeartbeatMustNotCloseRaftConnectionInUse`: no manifest read fails while a member joins a healthy cluster (4 of 34 failed before).
+- `TestReviewT1_IdleMemberKeepsItsRaftConnections`: after 30 idle heartbeats the member still holds its Raft connections, the leader's among them, and its next manifest read succeeds.
+- `TestReviewT1_OnlyRaftNodeAutoClientsAreClosed` in `tube/`: the discovery restart is scoped to Raft nodes.
+
+I checked causation directly: with only the one call in `czar.go` disabled the first test passed, and it failed again when the call was restored.
+
+On the order dependence: I found no protocol state leaking between tests. The failure needs a request to overlap a once-per-second close, so it depends on phase, and what ran earlier in the process shifts the phase. With the close gone there is no window left, so I did not pursue which shared stream shifts it.
 
 **Fix.** Retry that call until it returns `ErrOutcomeUnknown` or a deadline passes, as `checkCircuitReconnect` already does for its read. Also give the transport its own error for "link down": today `ErrUnavailable` ("replica has no active leased data view") is returned for a closed circuit, which is what made this failure misleading.
 

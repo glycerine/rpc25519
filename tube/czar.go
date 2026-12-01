@@ -1149,8 +1149,6 @@ fullRestart:
 		}
 		//vv("begin main loop at haveSess")
 
-		var closedSockets bool
-		_ = closedSockets
 
 	haveSess:
 		for ii := 0; ; ii++ {
@@ -1174,7 +1172,6 @@ fullRestart:
 			switch CzarState(czar.cState.Load()) {
 
 			case UnknownCzarState:
-				closedSockets = false
 
 				// find the czar. it might be me.
 				// we try to write to the "czar" key with a lease.
@@ -1818,13 +1815,8 @@ fullRestart:
 						continue fullRestart
 					}
 
-					// try more often, still have members keeping conn to raft leader
-					if true { // !closedSockets {
-						// just takes up file handles.
-						closedSockets = true
-						//vv("non-czar: closing autoCli")
-						cli.closeAutoClientSockets()
-					}
+					// The connections to the Raft cluster stay open; see
+					// closeAutoClientSockets for why nothing is closed here.
 
 					czar.memberHeartBeatCh = time.After(czar.memberHeartBeatDur)
 

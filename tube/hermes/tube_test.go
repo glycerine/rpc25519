@@ -341,20 +341,12 @@ func membershipAndActivation(t *testing.T) {
 		// transport attempt at a different peer after the view change.
 		base := uint64(1)
 		target := b.replica.target()
-		// The czar change and the Raft leader stop above can retire the
-		// circuit under a single attempt; Service.do would simply try again.
-		settle, done := context.WithTimeout(t.Context(), 5*time.Second)
-		for {
-			_, _, err := b.transport.Call(settle, target.Routes[c.replica.id], c.replica.id, miss, &base)
-			if errors.Is(err, ErrOutcomeUnknown) {
-				break
-			}
-			if settle.Err() != nil || err == nil || errors.Is(err, errConflict) {
-				t.Fatalf("superseded forwarded CAS returned %v", err)
-			}
-			time.Sleep(10 * time.Millisecond)
+		// One attempt, no retry. This call used to fail about half the time
+		// when the member heartbeat closed the link under it (T1 in
+		// REVIEW.md); a retry here would hide that coming back.
+		if _, _, err := b.transport.Call(t.Context(), target.Routes[c.replica.id], c.replica.id, miss, &base); !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("superseded forwarded CAS returned %v", err)
 		}
-		done()
 		do(c, Request{Key: record.Key, ID: 13, Kind: CAShlc, Expect: stored, Write: nil}, Result{Before: after})
 		typeOnly := &Value{Vtyp: 7}
 		zero := &Value{}

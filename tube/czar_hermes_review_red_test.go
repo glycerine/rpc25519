@@ -115,3 +115,44 @@ func TestReviewH7_SilentRosterAdoptionStillUpcallsOnConfirmation(t *testing.T) {
 		t.Fatalf("an unchanged heartbeat produced another upcall (%d)", len(s.UpcallMembershipChangeCh))
 	}
 }
+
+// T1 in hermes/REVIEW.md. closeAutoClientSockets restarts leader discovery by
+// closing the connections a Tube client holds to the Raft nodes. It must
+// leave alone the auto-client connections that other peer services on the
+// same rpc25519 server opened, such as a Hermes replica's links to the other
+// replicas.
+func TestReviewT1_OnlyRaftNodeAutoClientsAreClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		nodes map[string]string
+		raft  []string
+		other []string
+	}{
+		// The configuration holds full peer URLs; a connection reports
+		// only scheme and host.
+		{"tcp", map[string]string{"node_0": "tcp://10.0.0.1:7000/tube-replica/83thd9I-I9bm7w2vMxcHbPs8cxr4", "node_1": "tcp://10.0.0.2:7000/tube-replica/ZywWnR6_q-FQKsRB5er4"},
+			[]string{"tcp://10.0.0.1:7000", "tcp://10.0.0.2:7000"},
+			[]string{"tcp://10.0.0.9:41234", "tcp://10.0.0.1:7001", "tcp://10.0.0.1:70", "", "tcp://"}},
+		{"tcp, bare addresses", map[string]string{"node_0": "tcp://10.0.0.1:7000", "node_1": "10.0.0.2:7000"},
+			[]string{"tcp://10.0.0.1:7000", "tcp://10.0.0.2:7000"},
+			[]string{"tcp://10.0.0.3:7000"}},
+		{"simnet", map[string]string{"node_0": "simnet://srv_node_0/tube-replica/abc", "node_1": "simnet://srv_node_1"},
+			[]string{"simnet://srv_node_0", "simnet://srv_node_1"},
+			[]string{"simnet://srv_member-a", "simnet://srv_node_10", "simnet://srv_node_"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &TubeNode{}
+			s.cfg.Node2Addr = tc.nodes
+			for _, addr := range tc.raft {
+				if !s.autoClientIsToRaftNode(addr) {
+					t.Errorf("connection to Raft node %q would be kept open", addr)
+				}
+			}
+			for _, addr := range tc.other {
+				if s.autoClientIsToRaftNode(addr) {
+					t.Errorf("connection to %q, which is not a Raft node, would be closed", addr)
+				}
+			}
+		})
+	}
+}

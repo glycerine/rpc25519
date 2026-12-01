@@ -12,6 +12,8 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -203,6 +205,171 @@ func TestReviewH10_SurvivorsRecoverWhileOneVoterStaysIsolated(t *testing.T) {
 		got, err := do(c, Request{Key: "x", ID: 3})
 		if err != nil || got.Before == nil || string(got.Before.Value) != "new" {
 			t.Fatalf("read on the surviving pair: %+v, %v", got.Before, err)
+		}
+	})
+}
+
+// T1, root cause. A non-czar member's membership loop calls
+// TubeNode.closeAutoClientSockets after every heartbeat, once a second. That
+// closes every auto-client connection on the member's rpc25519 server, and
+// Hermes' outbound circuits ride on exactly those connections. So each
+// second every non-czar replica lost all its outbound links: whatever INV,
+// ACK, VAL or forwarded request was in flight on them was dropped and left
+// to the retry timer, and the next send paid for a fresh dial. The flaky
+// single-shot call in TestTubeMembershipAndActivation was a request that
+// happened to be in flight when the heartbeat fired.
+func TestReviewT1_MemberHeartbeatMustNotCloseHermesCircuits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clus, _, _, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
+		defer clus.Close()
+		a, stopA := startMember(t, clus, "member-a") // first member: the czar
+		defer stopA()
+		waitInstalled(t, a, 1)
+		b, stopB := startMember(t, clus, "member-b") // a plain member, with heartbeats
+		defer stopB()
+		waitInstalled(t, a, 2)
+		waitInstalled(t, b, 2)
+
+		id := a.replica.id
+		addr := b.replica.target().Routes[id]
+		peer := b.transport
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		if _, done, err := peer.Call(ctx, addr, id, Request{Key: "k", ID: 1}, nil); !done || err != nil {
+			t.Fatalf("warm-up read: done=%t err=%v", done, err)
+		}
+		cancel()
+		link, err := peer.link(t.Context(), id, addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Nothing happens for five heartbeats: no faults, no traffic.
+		time.Sleep(5 * time.Second)
+
+		why, halted := link.ckt.Halt.ReqStop.Reason()
+		peer.mu.Lock()
+		kept := peer.links[id] == link
+		peer.mu.Unlock()
+		if halted || !kept {
+			t.Fatalf("an idle Hermes circuit from a healthy member to a healthy member was torn down within five seconds (halted=%t, still registered=%t): %v", halted, kept, why)
+		}
+	})
+}
+
+// countingStore counts manifest reads that fail.
+type countingStore struct {
+	ManifestStore
+	mu     sync.Mutex
+	loads  int
+	failed []error
+}
+
+func (c *countingStore) Load(ctx context.Context) (Checkpoint, int64, error) {
+	cp, v, err := c.ManifestStore.Load(ctx)
+	c.mu.Lock()
+	c.loads++
+	if err != nil {
+		c.failed = append(c.failed, err)
+	}
+	c.mu.Unlock()
+	return cp, v, err
+}
+
+// T1, second half. The member heartbeat closed the Tube client's connections
+// to the Raft cluster whether or not they were in use. A replica that is
+// waiting out a handoff rereads the activation record on every retry tick,
+// so once a second its read found the connection gone ("no leader known"),
+// redialed every voter, and lost it again at the next heartbeat. With a
+// healthy Raft cluster and no fault injected, joining a member must not fail
+// a single manifest read.
+func TestReviewT1_HeartbeatMustNotCloseRaftConnectionInUse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clus, _, _, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
+		defer clus.Close()
+		a, stopA := startMember(t, clus, "member-a")
+		defer stopA()
+		waitInstalled(t, a, 1)
+
+		// Start b by hand so that its manifest reads can be counted from the
+		// first one.
+		cfg := *clus.Cfg
+		cfg.MyName = "member-b"
+		cfg.PeerServiceName = tube.TUBE_CLIENT
+		cfg.ClockDriftBound = 500 * time.Millisecond
+		m := tube.NewRMember(t.Name(), &cfg)
+		m.TestingAmCzarCh = nil
+		if err := m.StartAndWait(); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		b, err := Attach(ctx, m, ConfigHermes{Retry: 150 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		counted := &countingStore{ManifestStore: b.store}
+		b.store = counted
+		done := make(chan error, 1)
+		go func() { done <- b.Run(ctx) }()
+		defer func() {
+			cancel()
+			m.Czar.Halt.RequestStop()
+			<-done
+			<-m.Czar.Halt.Done.Chan
+		}()
+
+		waitInstalled(t, a, 2)
+		waitInstalled(t, b, 2)
+		counted.mu.Lock()
+		defer counted.mu.Unlock()
+		if len(counted.failed) != 0 {
+			t.Fatalf("%d of %d manifest reads failed while a member joined a healthy cluster; first: %v", len(counted.failed), counted.loads, counted.failed[0])
+		}
+	})
+}
+
+// T1, the policy that replaced the heartbeat-time close. A member keeps its
+// connections to the Raft cluster, the leader's among them, for as long as
+// it lives: it needs the leader to elect a new czar when the current one is
+// lost, and the data plane reads and writes its activation record through
+// it. Nothing may take them away from a member that is merely idle, and the
+// first manifest read after a long quiet spell must succeed without a
+// rediscovery. Before the fix a settled non-czar member held none.
+func TestReviewT1_IdleMemberKeepsItsRaftConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clus, _, leader, _ := tube.SetupTestClusterWithCustomConfig(nil, t, 3, 0, 815)
+		defer clus.Close()
+		a, stopA := startMember(t, clus, "member-a")
+		defer stopA()
+		waitInstalled(t, a, 1)
+		b, stopB := startMember(t, clus, "member-b") // a plain member
+		defer stopB()
+		waitInstalled(t, a, 2)
+		waitInstalled(t, b, 2)
+
+		raft := func() map[string]bool {
+			held := map[string]bool{}
+			list, _ := b.member.TubeClient().Srv.AutoClients()
+			for _, c := range list {
+				if strings.Contains(c.RemoteAddr(), "srv_node_") {
+					held[c.RemoteAddr()] = true
+				}
+			}
+			return held
+		}
+		before := raft()
+		time.Sleep(30 * time.Second) // thirty member heartbeats, nothing else
+		after := raft()
+		leaderAddr := fmt.Sprintf("simnet://srv_node_%d", leader)
+		if !after[leaderAddr] {
+			t.Fatalf("an idle member lost its connection to the Raft leader %s; before: %v, after 30 s: %v", leaderAddr, before, after)
+		}
+		if len(after) < len(before) {
+			t.Fatalf("an idle member's Raft connections were closed under it; before: %v, after 30 s: %v", before, after)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		if _, _, err := b.store.Load(ctx); err != nil {
+			t.Fatalf("first manifest read after an idle spell: %v", err)
 		}
 	})
 }
