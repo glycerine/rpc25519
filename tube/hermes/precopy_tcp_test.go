@@ -73,8 +73,44 @@ func TestPrecopyOverTCP(t *testing.T) {
 	c.PeerServiceName = tube.TUBE_CLIENT
 	c.ClockDriftBound = 500 * time.Millisecond
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+
+	// First against a founder that allows its database to be closed for no
+	// time at all. Where the filesystem clones, a snapshot takes none and is
+	// given. Where the files have to be copied, the founder says so without
+	// closing anything, and the node has no pre-copy: it would join as any
+	// new member does.
+	_, pre, err := storesync.EstimateSnapshot(a.replica.disk.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := a.snapshotLimit
+	if limit != storesync.DefaultSnapshotLimit {
+		t.Fatalf("a member's snapshot limit is %v by default; want %v", limit, storesync.DefaultSnapshotLimit)
+	}
+	if pre.Cloned < pre.Files {
+		a.snapshotLimit = time.Nanosecond
+		stats, err := Precopy(ctx, t.Name(), &c, storesync.PrecopyConfig{})
+		if err == nil || !strings.Contains(err.Error(), storesync.ErrSnapshotSlow.Error()) || len(stats.Rounds) != 0 {
+			t.Fatalf("pre-copy from a member that may not close its database long enough to copy its store: %+v, %v", stats, err)
+		}
+		t.Logf("refused: %v", err)
+		a.replica.mu.Lock()
+		gave, open, failed := a.replica.lastSnapshot.Files, a.replica.open(), a.replica.storeErr
+		a.replica.mu.Unlock()
+		if gave != 0 || !open || failed != nil {
+			t.Fatalf("a member that refused a pre-copy: made a snapshot of %d files, serving %t, store error %v", gave, open, failed)
+		}
+		if left, _ := filepath.Glob(a.replica.disk.path + ".*"); len(left) != 0 {
+			t.Fatalf("a refused pre-copy left %v beside the member's store", left)
+		}
+		if storesync.PrecopyGiver(filepath.Join(c.DataDir, filepath.Base(a.replica.disk.path))) != "" {
+			t.Fatal("a refused pre-copy left the node a pre-copy")
+		}
+		a.snapshotLimit = limit
+	}
+
 	stats, err := Precopy(ctx, t.Name(), &c, storesync.PrecopyConfig{Rounds: 2, Settle: 64 << 10})
-	cancel()
 	if err != nil || stats.Skipped != "" || len(stats.Rounds) == 0 {
 		t.Fatalf("pre-copy: %+v, %v", stats, err)
 	}

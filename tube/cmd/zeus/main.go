@@ -55,6 +55,18 @@ func run(ctx context.Context, configPath string) error {
 		}
 	}
 
+	// ZEUSDB_PRECOPY_PAUSE is the longest this member keeps its database closed
+	// to make the snapshot that a joining node pre-copies, as a duration
+	// ("30s", "2m"); "-1s" for no limit. It matters only where the
+	// filesystem cannot clone files, so that the snapshot is a copy: a store
+	// too large to copy in this time is not given. The default is
+	// storesync.DefaultSnapshotLimit.
+	if raw := os.Getenv("ZEUSDB_PRECOPY_PAUSE"); raw != "" {
+		if zcfg.PrecopyPause, err = time.ParseDuration(raw); err != nil {
+			return fmt.Errorf("ZEUSDB_PRECOPY_PAUSE=%q is not a duration", raw)
+		}
+	}
+
 	// A node that will have to be given the store copies a member's store
 	// directory before it joins, while it is outside the roster and the
 	// tablespace serves (zeusdb/precopy.go). The view change that admits it
@@ -72,11 +84,14 @@ func run(ctx context.Context, configPath string) error {
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
+		case err != nil && len(stats.Rounds) > 0:
+			log.Printf("ZeusDB pre-copy stopped after %d rounds and %d bytes; joining with what it brought: %v", len(stats.Rounds), stats.Sent(), err)
 		case err != nil:
-			log.Printf("ZeusDB pre-copy did not complete; joining without it: %v", err)
+			log.Printf("ZeusDB pre-copy was not made; joining without it: %v", err)
 		case stats.Skipped != "":
 			log.Printf("ZeusDB joins without a pre-copy: %s", stats.Skipped)
-		default:
+		}
+		if stats.Skipped == "" {
 			for i, r := range stats.Rounds {
 				log.Printf("ZeusDB pre-copy round %d: %d bytes from %s in %v; its database was closed for %v (%d of %d files cloned)",
 					i+1, r.Sent, r.From, r.Took, r.Snapshot.Paused, r.Snapshot.Cloned, r.Snapshot.Files)

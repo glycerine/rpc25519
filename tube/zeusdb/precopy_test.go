@@ -396,3 +396,58 @@ func TestPrecopyIsNotReportedAsTheStore(t *testing.T) {
 		t.Fatalf("a node with a pre-copy and an empty store reports holding view %s with %d origins seen", rep.Header.Short(), len(rep.Seen))
 	}
 }
+
+// A member does not close its database for a snapshot that it would have to
+// give up: where the files have to be copied and that would take longer than
+// it allows, it refuses with its database open. Where the filesystem clones,
+// the limit does not come into it.
+func TestSnapshotRefusedWhereItWouldTakeTooLong(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	s, n := servingAlone(t, "giver", dir)
+	for i := range 8 {
+		n.run("giver", Transaction{txPut(fmt.Sprintf("large-%d", i), strings.Repeat("v", 64<<10))}, "giver")
+	}
+	_, pre, err := storesync.EstimateSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAt := 0
+	if err := s.onLoop(t.Context(), func() {
+		s.whileClosed = func() { closedAt++ }
+		s.snapshotLimit = time.Nanosecond
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _, err := s.snapshot(t.Context())
+	if pre.Cloned == pre.Files {
+		if err != nil {
+			t.Fatalf("this filesystem clones, and a snapshot under a limit failed: %v", err)
+		}
+		storesync.Discard(snap)
+		return
+	}
+	if !errors.Is(err, storesync.ErrSnapshotSlow) || snap != "" {
+		t.Fatalf("a snapshot that must copy %d bytes within a nanosecond gave %q, %v", pre.Bytes, snap, err)
+	}
+	var open bool
+	var failed error
+	var recorded int
+	if err := s.onLoop(t.Context(), func() {
+		open, failed, recorded = s.disk.db != nil, s.fatal(), s.lastSnapshot.Files
+		s.snapshotLimit = time.Minute
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if closedAt != 0 || !open || failed != nil || recorded != 0 {
+		t.Fatalf("after a refusal: database closed %d times, open %t, error %v, %d files recorded as given", closedAt, open, failed, recorded)
+	}
+	if left, _ := filepath.Glob(dir + ".*"); len(left) != 0 {
+		t.Fatalf("a refused snapshot left %v", left)
+	}
+	// With time enough, the same member gives it.
+	snap, stats, err := s.snapshot(t.Context())
+	if err != nil || closedAt != 1 || stats.Files == 0 {
+		t.Fatalf("a snapshot with a minute to finish: %+v, %v", stats, err)
+	}
+	storesync.Discard(snap)
+}

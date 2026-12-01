@@ -47,6 +47,11 @@ func PrecopyBeforeJoining(ctx context.Context, tableSpace string, cfg *tube.Tube
 		return stats, nil
 	}
 	own := *cfg
+	if own.RpcCfg != nil {
+		// A listener of its own: closing this node must not close what the
+		// member, started later from the same configuration, will share.
+		own.RpcCfg = own.RpcCfg.CloneForNewServer()
+	}
 	node := tube.NewTubeNode(own.MyName, &own)
 	if err = node.InitAndStart(); err != nil {
 		return stats, err

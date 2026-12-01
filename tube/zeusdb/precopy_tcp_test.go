@@ -65,8 +65,49 @@ func TestPrecopyOverTCP(t *testing.T) {
 	c.PeerServiceName = tube.TUBE_CLIENT
 	c.ClockDriftBound = 500 * time.Millisecond
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+
+	// First against a founder that allows its database to be closed for no
+	// time at all. Where the filesystem clones, a snapshot takes none and is
+	// given. Where the files have to be copied, the founder says so without
+	// closing anything, and the node has no pre-copy: it would join as any
+	// new member does.
+	var path string
+	var limit time.Duration
+	_ = a.onLoop(t.Context(), func() { path, limit = a.disk.path, a.snapshotLimit })
+	if limit != storesync.DefaultSnapshotLimit {
+		t.Fatalf("a member's snapshot limit is %v by default; want %v", limit, storesync.DefaultSnapshotLimit)
+	}
+	_, pre, err := storesync.EstimateSnapshot(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pre.Cloned < pre.Files {
+		_ = a.onLoop(t.Context(), func() { a.snapshotLimit = time.Nanosecond })
+		stats, err := Precopy(ctx, t.Name(), &c, storesync.PrecopyConfig{})
+		if err == nil || !strings.Contains(err.Error(), storesync.ErrSnapshotSlow.Error()) || len(stats.Rounds) != 0 {
+			t.Fatalf("pre-copy from a member that may not close its database long enough to copy its store: %+v, %v", stats, err)
+		}
+		t.Logf("refused: %v", err)
+		var gave int
+		var serving bool
+		var failed error
+		_ = a.onLoop(t.Context(), func() {
+			gave, serving, failed = a.lastSnapshot.Files, a.leased(), a.fatal()
+			a.snapshotLimit = limit
+		})
+		if gave != 0 || !serving || failed != nil {
+			t.Fatalf("a member that refused a pre-copy: made a snapshot of %d files, serving %t, error %v", gave, serving, failed)
+		}
+		if left, _ := filepath.Glob(path + ".*"); len(left) != 0 {
+			t.Fatalf("a refused pre-copy left %v beside the member's store", left)
+		}
+		if storesync.PrecopyGiver(filepath.Join(c.DataDir, filepath.Base(path))) != "" {
+			t.Fatal("a refused pre-copy left the node a pre-copy")
+		}
+	}
+
 	stats, err := Precopy(ctx, t.Name(), &c, storesync.PrecopyConfig{Rounds: 2, Settle: 64 << 10})
-	cancel()
 	if err != nil || stats.Skipped != "" || len(stats.Rounds) == 0 {
 		t.Fatalf("pre-copy: %+v, %v", stats, err)
 	}

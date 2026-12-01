@@ -359,3 +359,53 @@ func plantPrecopy(t *testing.T, dir, from, giver string) {
 		t.Fatal(err)
 	}
 }
+
+// A replica does not close its database for a snapshot that it would have
+// to give up: where the files have to be copied and that would take longer
+// than it allows, it refuses with its database open. Where the filesystem
+// clones, the limit does not come into it.
+func TestSnapshotRefusedWhereItWouldTakeTooLong(t *testing.T) {
+	now := time.Unix(100, 0)
+	dir := filepath.Join(t.TempDir(), "db")
+	r := servingAlone(t, dir, "giver", &now)
+	for i := range 8 {
+		diskOp(t, r, Request{Key: fmt.Sprintf("large-%d", i), ID: uint64(i + 1), Kind: Put, Write: Bytes(strings.Repeat("v", 64<<10))})
+	}
+	_, pre, err := storesync.EstimateSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAt := 0
+	r.mu.Lock()
+	r.whileClosed = func() { closedAt++ }
+	r.mu.Unlock()
+	snap, _, err := r.snapshot(time.Nanosecond)
+	if pre.Cloned == pre.Files {
+		if err != nil {
+			t.Fatalf("this filesystem clones, and a snapshot under a limit failed: %v", err)
+		}
+		storesync.Discard(snap)
+		return
+	}
+	if !errors.Is(err, storesync.ErrSnapshotSlow) || snap != "" {
+		t.Fatalf("a snapshot that must copy %d bytes within a nanosecond gave %q, %v", pre.Bytes, snap, err)
+	}
+	if closedAt != 0 {
+		t.Fatal("the database was closed for a snapshot that was refused")
+	}
+	r.mu.Lock()
+	open, failed, recorded := r.disk.db != nil, r.storeErr, r.lastSnapshot.Files
+	r.mu.Unlock()
+	if !open || failed != nil || recorded != 0 {
+		t.Fatalf("after a refusal: database open %t, store error %v, %d files recorded as given", open, failed, recorded)
+	}
+	if left, _ := filepath.Glob(dir + ".*"); len(left) != 0 {
+		t.Fatalf("a refused snapshot left %v", left)
+	}
+	// With time enough, the same replica gives it.
+	snap, stats, err := r.snapshot(time.Minute)
+	if err != nil || closedAt != 1 || stats.Files == 0 {
+		t.Fatalf("a snapshot with a minute to finish: %+v, %v", stats, err)
+	}
+	storesync.Discard(snap)
+}
