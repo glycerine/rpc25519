@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	//"runtime/debug"
 
 	"github.com/glycerine/ipaddr"
@@ -70,7 +71,23 @@ func LoadFromDiskTubeConfig(configName string, quiet, useSimNet, isTest bool) (*
 
 // LoadTubeClientConfig reads a production client's zlisp configuration. An
 // empty path selects <configName>.default.cfg in Tube's configuration directory.
-func LoadTubeClientConfig(configName, path string) (*TubeConfig, error) {
+func LoadTubeClientConfig(configName, path string) (cfg *TubeConfig, err error) {
+	// Production config assertions report invalid settings by panicking. CLI
+	// callers need a diagnostic and exit status for those input errors.
+	defer func() {
+		if cause := recover(); cause != nil {
+			switch problem := cause.(type) {
+			case runtime.Error:
+				panic(problem)
+			case error:
+				err = fmt.Errorf("loading %s configuration: %w", configName, problem)
+			case string:
+				err = fmt.Errorf("loading %s configuration: %s", configName, problem)
+			default:
+				panic(cause)
+			}
+		}
+	}()
 	return loadTubeClientConfig(configName, path, ".default.cfg", false, false, false)
 }
 

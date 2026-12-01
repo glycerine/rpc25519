@@ -59,6 +59,12 @@ On Go 1.24.3 or Go 1.25, the synctest tests
 run with `GOEXPERIMENT=synctest go test -v`;
 or `GOEXPERIMENT=synctest go test -v -race`.
 
+### Exploring ZeusDB and Hermes
+
+Install the two clients from the repository root with `go install ./tube/cmd/zup ./tube/cmd/hermup`. Run `zup node.cfg` for ZeusDB or `hermup node.cfg` for Hermes. Both accept the same zlisp Tube configuration as the data node. Without an argument they load `zup.default.cfg` or `hermup.default.cfg` from the Tube config directory. They discover a running database member through Tube. To choose one directly, pass `-addr host:port` before the configuration path. The database server must include support for the client circuit.
+
+At either prompt, `!fruit ripe 7` writes the bytes `ripe` with type 7. Enter `.fruit` to read the record and its HLC, `cas fruit ripe fresh 7 9` to conditionally update it, or `^fr` to scan a prefix. Type `help` for range scans, numeric addition, quoting and other commands. The databases each expose one keyspace. ZeusDB supports atomic programs with `begin`, `check`, `commit` and `abort`. Hermes supports `cashlc` for a version-sensitive swap. Both clients also read commands from standard input.
+
 more in depth discussion/details from tube.go
 --------------------
 

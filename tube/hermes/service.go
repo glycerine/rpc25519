@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/glycerine/rpc25519/tube"
+	"github.com/glycerine/rpc25519/tube/dbclient"
 )
 
 // Service runs on one membership incarnation. Each restart needs a fresh
@@ -97,6 +98,9 @@ func (s *Service) Run(ctx context.Context) error {
 		s.outMu.Unlock()
 		s.writers.Wait()
 	}()
+	if err := dbclient.Serve(ctx, s.member.TubeClient().Srv, dbclient.Hermes, s.clientRequest); err != nil {
+		return err
+	}
 	loop := func(work func(context.Context)) {
 		wg.Add(1)
 		go func() {

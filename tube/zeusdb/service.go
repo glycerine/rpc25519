@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/glycerine/rpc25519/tube"
+	"github.com/glycerine/rpc25519/tube/dbclient"
 )
 
 // Service owns one RMember incarnation. Run is the sole mutator of the
@@ -121,6 +122,9 @@ func (s *Service) Run(ctx context.Context) error {
 		workers.Wait()
 		s.disk.close()
 	}()
+	if err := dbclient.Serve(ctx, s.member.TubeClient().Srv, dbclient.Zeus, s.clientRequest); err != nil {
+		return err
+	}
 	workers.Add(1)
 	go func() {
 		defer workers.Done()

@@ -61,12 +61,20 @@ func NewTubeConfigFromSexpString(sexp string, env *zygo.Zlisp) (cfg *TubeConfig,
 	}
 
 	mycfg, err := env.EvalString(sexp)
-	panicOn(err)
-	//mystr := mycfg.SexpString(nil)
-
-	_, err = zygo.ToGoFunction(env, "togo", []zygo.Sexp{mycfg})
-	panicOn(err)
-	cfg = mycfg.(*zygo.SexpHash).GoShadowStruct.(*TubeConfig)
+	if err != nil {
+		return nil, err
+	}
+	record, ok := mycfg.(*zygo.SexpHash)
+	if !ok {
+		return nil, fmt.Errorf("expected a tubeConfig record")
+	}
+	if _, err = zygo.ToGoFunction(env, "togo", []zygo.Sexp{mycfg}); err != nil {
+		return nil, err
+	}
+	cfg, ok = record.GoShadowStruct.(*TubeConfig)
+	if !ok || cfg == nil {
+		return nil, fmt.Errorf("invalid tubeConfig record")
+	}
 	if cfg.RpcCfg == nil {
 		cfg.RpcCfg = rpc.NewConfig()
 	}
