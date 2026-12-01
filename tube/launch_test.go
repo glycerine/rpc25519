@@ -25,7 +25,7 @@ func TestLaunchOnVotersAndShadow(t *testing.T) {
 			attempts[key]++
 			attempt := attempts[key]
 			mu.Unlock()
-			if key == "node_2/zeus" {
+			if key == "late-shadow/zeus" {
 				if attempt == 1 {
 					return errors.New("temporary start failure")
 				}
@@ -43,11 +43,6 @@ func TestLaunchOnVotersAndShadow(t *testing.T) {
 		c, _, lead, _ := SetupTestClusterWithCustomConfig(cfg, t, 3, 0, 55)
 		leader := c.Nodes[lead]
 		defer c.Close()
-		shadow := c.Nodes[2]
-		_, _, err := shadow.RemovePeerIDFromCluster(ctx, false, false, shadow.name, shadow.PeerID, TUBE_REPLICA, shadow.BaseServerHostPort(), leader.URL, 5*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
 		cc := *cfg
 		cc.PeerServiceName = TUBE_CLIENT
 		cc.RpcCfg = cfg.RpcCfg.CloneForNewServer()
@@ -88,11 +83,31 @@ func TestLaunchOnVotersAndShadow(t *testing.T) {
 		}
 		waitFor(leader, "zeus")
 		waitFor(c.Nodes[1], "zeus")
-		_, _, err = shadow.AddPeerIDToCluster(ctx, false, true, shadow.name, shadow.PeerID, TUBE_REPLICA, shadow.BaseServerHostPort(), leader.URL, 5*time.Second)
+		shadowCfg := *cfg
+		shadowCfg.PeerServiceName = TUBE_REPLICA
+		shadowCfg.RpcCfg = cfg.RpcCfg.CloneForNewServer()
+		shadowCfg.RpcCfg.ServerAddr = "late-shadow"
+		shadow := NewTubeNode("late-shadow", &shadowCfg)
+		if err := shadow.InitAndStart(); err != nil {
+			t.Fatal(err)
+		}
+		defer shadow.Close()
+		// The new shadow already has a live circuit to the cluster when admitted.
+		if _, _, _, _, _, _, _, err := leader.GetPeerListFrom(ctx, shadow.URL, shadow.name); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = cli.AddPeerIDToCluster(ctx, false, true, shadow.name, shadow.PeerID, TUBE_REPLICA, shadow.BaseServerHostPort(), leader.URL, 5*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
 
+		for !hasLaunchMember(shadow.Inspect().ShadowReplicas, shadow.name) {
+			select {
+			case <-ctx.Done():
+				t.Fatal("shadow did not receive admission")
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
 		for _, name := range []string{"hermes", "hermes"} {
 			if err := sess.Launch(ctx, name); err != nil {
 				t.Fatal(err)
@@ -102,7 +117,7 @@ func TestLaunchOnVotersAndShadow(t *testing.T) {
 		waitFor(c.Nodes[1], "zeus", "hermes")
 		waitFor(shadow, "hermes")
 		mu.Lock()
-		previous := attempts["node_2/zeus"]
+		previous := attempts["late-shadow/zeus"]
 		mu.Unlock()
 		if previous != 0 {
 			t.Fatal("new shadow inherited the earlier Zeus launch")
@@ -119,7 +134,7 @@ func TestLaunchOnVotersAndShadow(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		for _, n := range c.Nodes {
+		for _, n := range append(slices.Clone(c.Nodes), shadow) {
 			for _, name := range launchNames {
 				want := 1
 				if n == shadow && name == "zeus" {
