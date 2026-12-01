@@ -102,12 +102,13 @@ func TestRunningDatabases(t *testing.T) {
 				}
 				if db == dbclient.Hermes {
 					current := line("apple")
-					_, clock, ok := strings.Cut(current, "Hlc=")
+					_, version, _ := strings.Cut(current, "Hlc=")
+					clock, _, ok := strings.Cut(version, " ")
 					if !ok {
 						t.Fatal(current)
 					}
 					contains("cashlc apple ripe 0 wrong 9 0", "rejected")
-					contains("cashlc apple ripe "+strings.TrimSpace(clock)+" new 9 10", "previous")
+					contains("cashlc apple ripe "+clock+" new 9 10", "previous")
 					contains("apple", `"new"  Vtyp=10`)
 				} else {
 					line("begin")

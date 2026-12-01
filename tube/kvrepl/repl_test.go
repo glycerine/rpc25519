@@ -80,6 +80,14 @@ func TestCommands(t *testing.T) {
 	}
 }
 
+func TestFormatHLC(t *testing.T) {
+	record := &dbclient.Record{Key: "k", Val: []byte("v"), Vtyp: 7, Hlc: 1704067200123456700}
+	want := `"k" = "v"  Vtyp=7 Hlc=1704067200123456700 (2024-01-01 00:00:00.123456700Z)`
+	if got := format(record); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestReplControl(t *testing.T) {
 	for _, db := range []string{dbclient.Zeus, dbclient.Hermes} {
 		for _, quit := range []string{"quit", "exit"} {
