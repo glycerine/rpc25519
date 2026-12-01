@@ -68,16 +68,33 @@ func newTubeStore(m *tube.RMember) *tubeStore {
 }
 
 func (s *tubeStore) Load(ctx context.Context) (Checkpoint, int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	t, err := s.client.Read(ctx, s.table, "view", 0, nil)
+	t, err := s.client.Read(readCtx, s.table, "view", 0, nil)
 	if err != nil {
 		if errors.Is(err, tube.ErrKeyNotFound) || err.Error() == tube.ErrKeyNotFound.Error() {
 			return Checkpoint{}, 0, nil
 		}
 		// A follower's Tube client normally talks to the czar directly.
 		// Refresh its route when a control-record read loses the Raft leader.
-		_, _, _, _, _, _ = s.client.HelperFindLeader(ctx, s.cfg, "", false, tube.KEEP_CKT_ONLY_IF_LEADER)
+		// Each configured voter gets its own bounded probe: one that is cut
+		// off for good must not use up the time needed to reach the others.
+		names := make([]string, 0, len(s.cfg.Node2Addr))
+		for name := range s.cfg.Node2Addr {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			probe, stop := context.WithTimeout(ctx, time.Second)
+			_, _, _, leader, _, _, ckt, e := s.client.GetPeerListFrom(probe, tube.FixAddrPrefix(s.cfg.Node2Addr[name]), name)
+			stop()
+			if e == nil && leader == name {
+				break
+			}
+			if ckt != nil {
+				ckt.Close(nil)
+			}
+		}
 		return Checkpoint{}, 0, err
 	}
 	cp, err := decodeCheckpoint(t.Val)

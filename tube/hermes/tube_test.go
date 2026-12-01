@@ -109,8 +109,8 @@ func checkCircuitO3(t *testing.T, clus *tube.TubeCluster, a, b, c *Service) {
 	t.Fatal("follower never published while coordinator input was partitioned")
 }
 
-// A timed-out request must release a circuit whose remote end has gone
-// silent. The next request to that incarnation reestablishes it.
+// A request that the remote end leaves unanswered for circuitTimeout must
+// release the circuit. The next request to that incarnation reestablishes it.
 func checkCircuitReconnect(t *testing.T, clus *tube.TubeCluster, src, dst *Service) {
 	t.Helper()
 	id := dst.replica.id
@@ -121,7 +121,7 @@ func checkCircuitReconnect(t *testing.T, clus *tube.TubeCluster, src, dst *Servi
 		t.Fatal(err)
 	}
 	dst.member.TubeClient().DropSends(1)
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*circuitTimeout)
 	q := Request{ID: 100, Key: "k"}
 	_, _, err = peer.Call(ctx, addr, id, q, nil)
 	cancel()
@@ -261,9 +261,20 @@ func TestTubeMembershipAndActivation(t *testing.T) {
 		// transport attempt at a different peer after the view change.
 		base := uint64(1)
 		target := b.replica.target()
-		if _, _, err := b.transport.Call(t.Context(), target.Routes[c.replica.id], c.replica.id, miss, &base); !errors.Is(err, ErrOutcomeUnknown) {
-			t.Fatalf("superseded forwarded CAS returned %v", err)
+		// The czar change and the Raft leader stop above can retire the
+		// circuit under a single attempt; Service.do would simply try again.
+		settle, done := context.WithTimeout(t.Context(), 5*time.Second)
+		for {
+			_, _, err := b.transport.Call(settle, target.Routes[c.replica.id], c.replica.id, miss, &base)
+			if errors.Is(err, ErrOutcomeUnknown) {
+				break
+			}
+			if settle.Err() != nil || err == nil || errors.Is(err, errConflict) {
+				t.Fatalf("superseded forwarded CAS returned %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
+		done()
 		do(c, Request{Key: record.Key, ID: 13, Kind: CAShlc, Expect: stored, Write: nil}, Result{Before: after})
 		typeOnly := &Value{Vtyp: 7}
 		zero := &Value{}

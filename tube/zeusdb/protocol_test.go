@@ -190,7 +190,7 @@ func TestCrashDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.close()
-	snap, err := d.snapshot()
+	snap, err := d.snapshot(true)
 	if err != nil || snap.Seen["a"] != 1 || len(snap.Pending) != 1 {
 		t.Fatal(snap, err)
 	}
@@ -204,7 +204,7 @@ func TestCrashDisk(t *testing.T) {
 	if err := d.validate("a", 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	snap, err = d.snapshot()
+	snap, err = d.snapshot(true)
 	if err != nil || len(snap.Pending) != 0 || len(snap.Keys) != 2 {
 		t.Fatal(snap, err)
 	}
@@ -280,7 +280,7 @@ func TestFailedDurableInstallCannotAck(t *testing.T) {
 	if b.err == nil || b.seen["a"] != 0 || !matchesPayload(b.keys["x"], word("old")) {
 		t.Fatalf("failed write accepted: error=%v seen=%v", b.err, b.seen)
 	}
-	snap, err := d.snapshot()
+	snap, err := d.snapshot(true)
 	if err != nil || snap.Seen["a"] != 0 || len(snap.Pending) != 0 || !matchesPayload(snap.Keys["x"], word("old")) {
 		t.Fatalf("partial disk state %+v %v", snap, err)
 	}

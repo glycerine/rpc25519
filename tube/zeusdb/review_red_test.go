@@ -10,9 +10,12 @@ package zeusdb
 // Z5 needs real Tube membership and is in review_red_synctest_test.go.
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/glycerine/rpc25519/tube"
 )
@@ -260,5 +263,126 @@ func TestReviewZ4_ReservedSlotWaitsForRepairTick(t *testing.T) {
 	_, cSends := c.needsExchange("b", cDelivered, false)
 	if !bSends && !cSends {
 		t.Fatal("c can now accept b's reserved transaction, but neither b nor c will start an exchange before the repair tick")
+	}
+}
+
+// reviewStore is a manifest that records what reconcile publishes.
+type reviewStore struct {
+	cp        Checkpoint
+	revision  int64
+	published *Checkpoint
+}
+
+func (m *reviewStore) Load(context.Context) (Checkpoint, int64, error) {
+	return m.cp, m.revision, nil
+}
+func (m *reviewStore) Publish(_ context.Context, revision int64, cp Checkpoint) error {
+	if revision != m.revision {
+		return errors.New("stale manifest revision")
+	}
+	m.published = &cp
+	return nil
+}
+
+// reviewService builds a Service around a real in-memory store and a manifest
+// fake, with a goroutine standing in for Run's event loop.
+func reviewService(t *testing.T, id string, store *reviewStore, observed Roster, fetch snapshotFunc) *Service {
+	t.Helper()
+	disk, err := openStore(id, "zeusdb-review", "cluster", "table", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{id: id, member: &tube.RMember{}, disk: disk, store: store, fetch: fetch,
+		transport: &circuitPeer{links: map[string]*peerLink{}},
+		events:    make(chan func()), done: make(chan struct{}), observed: &observed}
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case f := <-s.events:
+				f()
+			case <-stop:
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { close(stop); disk.close() })
+	return s
+}
+
+// Z7. recoverCut takes records from the first witness only. A member that is
+// retained across the view change has its own sealed disk as that witness, so
+// its peers are asked for a report (prefixes and pending slots), not for their
+// whole database. A member with no local witness asks exactly one peer for
+// the full image.
+func TestReviewZ7_OnlyTheBaselineWitnessShipsRecords(t *testing.T) {
+	past := time.Now().Add(-time.Hour) // the fence has long passed
+	source := testRoster("a", "b", "c")
+	source.View.CzarLeaseUntilTm = past
+	record := func(k, v string) *Value { return &Value{Key: k, Val: []byte(v), Vtyp: 7} }
+	// What b holds beyond the others: one slot from the departed origin c.
+	extra := Slot{Origin: "c", Seq: 1, Patch: []Change{{"z", record("z", "from-c")}}}
+	type ask struct {
+		id   string
+		full bool
+	}
+
+	t.Run("retained member", func(t *testing.T) {
+		target := testRoster("a", "b")
+		target.View.WithinCzarVersion = source.View.WithinCzarVersion + 1
+		target.View.CzarLeaseUntilTm = past
+		store := &reviewStore{cp: Checkpoint{Roster: source}, revision: 1}
+		var asked []ask
+		s := reviewService(t, "a", store, target, func(_ context.Context, id, _ string, _ Roster, full bool) (Snapshot, error) {
+			asked = append(asked, ask{id, full})
+			return Snapshot{Available: true, Seen: map[string]uint64{"c": 1}, Pending: []Slot{extra}}, nil
+		})
+		if err := s.disk.install("a", Checkpoint{Roster: source, Keys: map[string]*Value{"x": record("x", "local")}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(asked) != 1 || asked[0] != (ask{"b", false}) {
+			t.Fatalf("a retained member with its own sealed disk asked %+v; want one report from b", asked)
+		}
+		got := store.published
+		if got == nil || !matchesPayload(got.Keys["x"], record("x", "local")) || !matchesPayload(got.Keys["z"], record("z", "from-c")) {
+			t.Fatalf("recovered checkpoint %+v", got)
+		}
+	})
+
+	t.Run("new member", func(t *testing.T) {
+		target := testRoster("a", "b", "d")
+		target.View.WithinCzarVersion = source.View.WithinCzarVersion + 1
+		target.View.CzarLeaseUntilTm = past
+		store := &reviewStore{cp: Checkpoint{Roster: source}, revision: 1}
+		var asked []ask
+		s := reviewService(t, "d", store, target, func(_ context.Context, id, _ string, _ Roster, full bool) (Snapshot, error) {
+			asked = append(asked, ask{id, full})
+			snap := Snapshot{Available: true, Seen: map[string]uint64{}}
+			if full {
+				snap.Keys = map[string]*Value{"x": record("x", "from-a")}
+			}
+			if id == "b" {
+				snap.Seen["c"], snap.Pending = 1, []Slot{extra}
+			}
+			return snap, nil
+		})
+		if err := s.reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(asked) != 2 || asked[0] != (ask{"a", true}) || asked[1] != (ask{"b", false}) {
+			t.Fatalf("a member with no local witness asked %+v; want the full image from a and a report from b", asked)
+		}
+		got := store.published
+		if got == nil || !matchesPayload(got.Keys["x"], record("x", "from-a")) || !matchesPayload(got.Keys["z"], record("z", "from-c")) {
+			t.Fatalf("recovered checkpoint %+v", got)
+		}
+	})
+
+	// A report must never be mistaken for a baseline.
+	if _, err := recoverCut(nil, []Snapshot{{Available: true, Seen: map[string]uint64{}}}); err == nil {
+		t.Fatal("recoverCut accepted a baseline witness that carries no records")
 	}
 }

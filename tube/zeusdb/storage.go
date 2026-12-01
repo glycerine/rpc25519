@@ -252,8 +252,14 @@ type Snapshot struct {
 	Clock                  tube.HLC
 }
 
-func (d *replicaStore) snapshot() (Snapshot, error) {
-	snap := Snapshot{Clock: d.clock, Available: true, Keys: map[string]*Value{}, Seen: map[string]uint64{}}
+// snapshot reads the sealed disk. A full snapshot carries every record and
+// can serve as the recovery baseline. A report carries only what recoverCut
+// takes from every other witness: per-origin prefixes, pending slots, clock.
+func (d *replicaStore) snapshot(full bool) (Snapshot, error) {
+	snap := Snapshot{Clock: d.clock, Available: true, Seen: map[string]uint64{}}
+	if full {
+		snap.Keys = map[string]*Value{}
+	}
 	err := d.db.View(func(tx *yogadb.ReadOnlyTx) error {
 		var scanErr error
 		tx.AscendRange("j", "k", func(k string, b []byte, _ uint64, _ yogadb.HLC) bool {
@@ -276,6 +282,17 @@ func (d *replicaStore) snapshot() (Snapshot, error) {
 		if scanErr != nil {
 			return scanErr
 		}
+		tx.AscendRange("p", "q", func(k string, b []byte, _ uint64, _ yogadb.HLC) bool {
+			if len(b) != 8 {
+				scanErr = errors.New("invalid ZeusDB watermark")
+				return false
+			}
+			snap.Seen[k[1:]] = binary.BigEndian.Uint64(b)
+			return true
+		})
+		if scanErr != nil || !full {
+			return scanErr
+		}
 		tx.AscendRange("k", "l", func(k string, b []byte, t uint64, _ yogadb.HLC) bool {
 			var version tube.HLC
 			if d.view.StampedValues {
@@ -288,17 +305,6 @@ func (d *replicaStore) snapshot() (Snapshot, error) {
 			}
 			key := k[1:]
 			snap.Keys[key] = &Value{Key: key, Val: bytes.Clone(b), Hlc: version, Vtyp: t}
-			return true
-		})
-		if scanErr != nil {
-			return scanErr
-		}
-		tx.AscendRange("p", "q", func(k string, b []byte, _ uint64, _ yogadb.HLC) bool {
-			if len(b) != 8 {
-				scanErr = errors.New("invalid ZeusDB watermark")
-				return false
-			}
-			snap.Seen[k[1:]] = binary.BigEndian.Uint64(b)
 			return true
 		})
 		return scanErr

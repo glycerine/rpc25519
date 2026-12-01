@@ -19,6 +19,7 @@ type Service struct {
 	disk          *replicaStore
 	store         ManifestStore
 	transport     *circuitPeer
+	fetch         snapshotFunc // transport.snapshot, replaceable in tests
 	period        time.Duration
 	events        chan func()
 	done          chan struct{}
@@ -69,6 +70,7 @@ func Attach(ctx context.Context, m *tube.RMember, retry time.Duration) (*Service
 		attached.Delete(m)
 		return nil, err
 	}
+	s.fetch = s.transport.snapshot
 	go func() {
 		<-m.Czar.Halt.Done.Chan
 		if s.started.CompareAndSwap(false, true) {

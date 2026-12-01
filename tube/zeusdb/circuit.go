@@ -23,8 +23,17 @@ const (
 	snapshotOp
 	replyOp
 	unavailableOp
+	reportOp // a snapshot without the record image
 )
 const circuitTimeout = time.Second
+
+// A full snapshot is the whole database in one fragment. It gets a budget of
+// its own instead of the one second that bounds a protocol exchange.
+const snapshotTimeout = 30 * time.Second
+
+// snapshotFunc asks the incarnation id at addr for its sealed image of the
+// source view: every record when full, otherwise prefixes and pending slots.
+type snapshotFunc func(ctx context.Context, id, addr string, source Roster, full bool) (Snapshot, error)
 
 type circuitPeer struct {
 	svc    *Service
@@ -109,9 +118,13 @@ func (p *circuitPeer) serve(local *rpc.LocalPeer, ctx context.Context, incoming 
 }
 
 func sendFragment(c *rpc.Circuit, op int, token string, payload []byte) error {
+	return sendFragmentWithin(c, circuitTimeout, op, token, payload)
+}
+
+func sendFragmentWithin(c *rpc.Circuit, limit time.Duration, op int, token string, payload []byte) error {
 	f := c.LpbFrom.NewFragment()
 	f.FragOp, f.FragSubject, f.Payload = op, token, payload
-	_, err := c.SendOneWay(f, circuitTimeout, 0)
+	_, err := c.SendOneWay(f, limit, 0)
 	return err
 }
 
@@ -244,8 +257,8 @@ func (p *circuitPeer) readReplies(id string, l *peerLink) {
 	}
 }
 
-func (p *circuitPeer) request(ctx context.Context, addr, id string, op int, payload []byte) (*rpc.Fragment, error) {
-	ctx, cancel := context.WithTimeout(ctx, circuitTimeout)
+func (p *circuitPeer) request(ctx context.Context, limit time.Duration, addr, id string, op int, payload []byte) (*rpc.Fragment, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	l, err := p.link(ctx, id, addr)
 	if err != nil {
@@ -288,6 +301,7 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 		return false
 	}
 	var out any
+	limit := circuitTimeout
 	switch f.FragOp {
 	case exchangeOp:
 		var in Packet
@@ -304,10 +318,14 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 		}); err != nil {
 			return false
 		}
-	case snapshotOp:
+	case snapshotOp, reportOp:
 		var v Roster
 		if decode(f.Payload, &v) != nil {
 			return false
+		}
+		full := f.FragOp == snapshotOp
+		if full {
+			limit = snapshotTimeout
 		}
 		if err := s.onLoop(p.ctx, func() {
 			if s.observed == nil {
@@ -315,7 +333,7 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 			}
 			for id := range s.observed.Members {
 				if c.RemoteServiceName == servicePrefix+id {
-					if snap, e := s.witness(v); e == nil {
+					if snap, e := s.witness(v, full); e == nil {
 						out = snap
 					}
 					break
@@ -331,14 +349,17 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 		return sendFragment(c, unavailableOp, f.FragSubject, nil) == nil
 	}
 	b, err := encode(out)
-	return err == nil && sendFragment(c, replyOp, f.FragSubject, b) == nil
+	return err == nil && sendFragmentWithin(c, limit, replyOp, f.FragSubject, b) == nil
 }
 func (p *circuitPeer) rpc(ctx context.Context, id, addr string, op int, in, out any) error {
+	return p.rpcWithin(ctx, circuitTimeout, id, addr, op, in, out)
+}
+func (p *circuitPeer) rpcWithin(ctx context.Context, limit time.Duration, id, addr string, op int, in, out any) error {
 	b, err := encode(in)
 	if err != nil {
 		return err
 	}
-	f, err := p.request(ctx, addr, id, op, b)
+	f, err := p.request(ctx, limit, addr, id, op, b)
 	if err != nil {
 		return err
 	}
@@ -347,8 +368,12 @@ func (p *circuitPeer) rpc(ctx context.Context, id, addr string, op int, in, out 
 	}
 	return decode(f.Payload, out)
 }
-func (p *circuitPeer) snapshot(ctx context.Context, id, addr string, v Roster) (Snapshot, error) {
+func (p *circuitPeer) snapshot(ctx context.Context, id, addr string, v Roster, full bool) (Snapshot, error) {
 	var out Snapshot
-	err := p.rpc(ctx, id, addr, snapshotOp, v, &out)
+	op, limit := reportOp, circuitTimeout
+	if full {
+		op, limit = snapshotOp, snapshotTimeout
+	}
+	err := p.rpcWithin(ctx, limit, id, addr, op, v, &out)
 	return out, err
 }

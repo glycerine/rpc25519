@@ -129,12 +129,19 @@ func (s *tubeStore) Publish(ctx context.Context, version int64, cp Checkpoint) e
 	return err
 }
 
+// recoverCut takes the record image from the first witness only (or from
+// the manifest, if that witness never installed the source view). Every other
+// witness contributes its per-origin prefixes and pending slots, so a report
+// without records is enough from them.
 func recoverCut(base map[string]*Value, witnesses []Snapshot) (map[string]*Value, error) {
 	if len(witnesses) == 0 {
 		return nil, errors.New("waiting for a sealed ZeusDB witness")
 	}
 	first := witnesses[0]
 	if !first.Uninstalled {
+		if first.Keys == nil {
+			return nil, errors.New("ZeusDB recovery baseline has no record image")
+		}
 		base = first.Keys
 	}
 	keys := maps.Clone(base)
@@ -182,7 +189,8 @@ func recoverCut(base map[string]*Value, witnesses []Snapshot) (map[string]*Value
 
 // witness runs on the local protocol loop. A fresh disk is authoritative
 // only for a source roster that actually included its owning incarnation.
-func (s *Service) witness(source Roster) (Snapshot, error) {
+// full asks for the record image as well; see replicaStore.snapshot.
+func (s *Service) witness(source Roster, full bool) (Snapshot, error) {
 	if s.observed == nil || !s.observed.View.VersionGT(&source.View) || s.fatal() != nil {
 		return Snapshot{}, ErrUnavailable
 	}
@@ -191,7 +199,7 @@ func (s *Service) witness(source Roster) (Snapshot, error) {
 		if !maps.Equal(v.Roster.Members, source.Members) {
 			return Snapshot{}, errors.New("old ZeusDB roster mismatch")
 		}
-		return s.disk.snapshot()
+		return s.disk.snapshot(full)
 	}
 	if v.Owner != "" && v.Roster.View.VersionGT(&source.View) {
 		return Snapshot{}, ErrUnavailable
@@ -239,7 +247,7 @@ func (s *Service) reconcile(ctx context.Context) error {
 			// Every retained origin must contribute. A new incarnation can add its
 			// sealed predecessor disk even when the previous roster is disjoint.
 			var local Snapshot
-			if err := s.onLoop(ctx, func() { local, _ = s.witness(source.Roster) }); err != nil {
+			if err := s.onLoop(ctx, func() { local, _ = s.witness(source.Roster, true) }); err != nil {
 				return err
 			}
 			if local.Available {
@@ -255,7 +263,9 @@ func (s *Service) reconcile(ctx context.Context) error {
 					}
 					continue
 				}
-				snap, err := s.transport.snapshot(ctx, id, target.Routes[id], source.Roster)
+				// Only the first witness supplies records. With a local one,
+				// or once a peer has, the rest send a report.
+				snap, err := s.fetch(ctx, id, target.Routes[id], source.Roster, len(witnesses) == 0)
 				if err != nil {
 					return err
 				}
@@ -269,7 +279,7 @@ func (s *Service) reconcile(ctx context.Context) error {
 					if id == s.id {
 						continue
 					}
-					snap, err := s.transport.snapshot(ctx, id, routes[id], source.Roster)
+					snap, err := s.fetch(ctx, id, routes[id], source.Roster, true)
 					if err == nil && snap.Available {
 						witnesses = append(witnesses, snap)
 						break

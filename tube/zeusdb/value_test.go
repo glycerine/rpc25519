@@ -125,7 +125,7 @@ func TestPreHLCRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.close()
-	snap, err := d.snapshot()
+	snap, err := d.snapshot(true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestPreHLCRecords(t *testing.T) {
 	if err := d.install("b", cp); err != nil {
 		t.Fatal(err)
 	}
-	snap, err = d.snapshot()
+	snap, err = d.snapshot(true)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	rpc "github.com/glycerine/rpc25519"
@@ -30,9 +31,14 @@ const (
 	revisionOp
 	conflictOp
 	unknownOp
+	rejectOp // the request itself is defective; its payload says why
 )
 
 const circuitTimeout = time.Second
+
+// errLinkDown is a transport condition: no usable circuit to that peer right
+// now. It says nothing about the peer's lease or data view.
+var errLinkDown = errors.New("Hermes peer circuit is not available")
 
 type circuitPeer struct {
 	svc    *Service
@@ -48,6 +54,9 @@ type peerLink struct {
 	ckt     *rpc.Circuit
 	err     error
 	waiting sync.Map // request token -> chan *rpc.Fragment
+	// silentSince is when the oldest request since the peer last answered
+	// was sent, in Unix nanoseconds, or zero if none is outstanding.
+	silentSince atomic.Int64
 }
 
 func startCircuitPeer(s *Service) (*circuitPeer, error) {
@@ -145,11 +154,14 @@ func (p *circuitPeer) receive(c *rpc.Circuit, f *rpc.Fragment) bool {
 			return false
 		}
 		res, done, e := s.localTry(q, attempt.Revision)
+		var bad *requestError
 		switch {
 		case errors.Is(e, errConflict):
 			op = conflictOp
 		case errors.Is(e, ErrOutcomeUnknown):
 			op = unknownOp
+		case errors.As(e, &bad):
+			op, reply = rejectOp, []byte(bad.msg)
 		case done && e == nil:
 			op = resultOp
 			reply, err = res.MarshalMsg(nil)
@@ -187,7 +199,7 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 		return nil, err
 	}
 	if addr == "" || p.ctx.Err() != nil {
-		return nil, ErrUnavailable
+		return nil, errLinkDown
 	}
 	p.mu.Lock()
 	l := p.links[id]
@@ -199,7 +211,7 @@ func (p *circuitPeer) link(ctx context.Context, id, addr string) (*peerLink, err
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-p.ctx.Done():
-			return nil, ErrUnavailable
+			return nil, errLinkDown
 		}
 	}
 	l = &peerLink{ready: make(chan struct{})}
@@ -248,6 +260,7 @@ func (p *circuitPeer) readReplies(id string, l *peerLink) {
 			if f.FromPeerServiceName != servicePrefix+id || f.ToPeerServiceName != p.local.PeerServiceName {
 				continue
 			}
+			l.silentSince.Store(0)
 			if ch, ok := l.waiting.LoadAndDelete(f.FragSubject); ok {
 				ch.(chan *rpc.Fragment) <- f
 			}
@@ -278,8 +291,6 @@ func (p *circuitPeer) Send(ctx context.Context, addr string, m Message) error {
 }
 
 func (p *circuitPeer) request(ctx context.Context, addr, id string, op int, payload []byte) (*rpc.Fragment, error) {
-	ctx, cancel := context.WithTimeout(ctx, circuitTimeout)
-	defer cancel()
 	l, err := p.link(ctx, id, addr)
 	if err != nil {
 		return nil, err
@@ -293,22 +304,35 @@ func (p *circuitPeer) request(ctx context.Context, addr, id string, op int, payl
 		l.ckt.Close(err)
 		return nil, err
 	}
+	l.silentSince.CompareAndSwap(0, time.Now().UnixNano())
+	// A missing remote circuit can silently discard fragments even if the
+	// underlying link accepts writes, so a silent link is retired and the
+	// next use dials a fresh one. The link also carries INV, ACK and VAL:
+	// what retires it is this peer leaving requests unanswered for
+	// circuitTimeout, whichever caller notices. One caller's own shorter
+	// deadline is not evidence against the peer.
+	retire := func(cause error) {
+		p.forget(id, l)
+		l.ckt.Close(cause)
+	}
+	silence := time.NewTimer(circuitTimeout)
+	defer silence.Stop()
 	select {
 	case f := <-ch:
 		return f, nil
+	case <-silence.C:
+		retire(context.DeadlineExceeded)
+		return nil, context.DeadlineExceeded
 	case <-ctx.Done():
-		// A missing remote circuit can silently discard fragments even if
-		// the underlying link accepts writes. Retry on a fresh circuit.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			p.forget(id, l)
-			l.ckt.Close(ctx.Err())
+		if since := l.silentSince.Load(); since != 0 && time.Since(time.Unix(0, since)) >= circuitTimeout {
+			retire(ctx.Err())
 		}
 		return nil, ctx.Err()
 	case <-l.ckt.Halt.ReqStop.Chan:
 		p.forget(id, l)
-		return nil, ErrUnavailable
+		return nil, errLinkDown
 	case <-p.ctx.Done():
-		return nil, ErrUnavailable
+		return nil, errLinkDown
 	}
 }
 
@@ -335,6 +359,9 @@ func (p *circuitPeer) Call(ctx context.Context, addr, id string, q Request, base
 	}
 	if f.FragOp == unknownOp {
 		return r, false, ErrOutcomeUnknown
+	}
+	if f.FragOp == rejectOp {
+		return r, false, &requestError{string(f.Payload)}
 	}
 	if f.FragOp != resultOp {
 		return r, false, errors.New("unexpected Hermes result fragment")

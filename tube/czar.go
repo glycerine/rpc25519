@@ -83,6 +83,11 @@ type Czar struct {
 	vers     *RMVersionTuple
 	listhash string // detect actual peerID list changes.
 
+	// upcallOwed: the roster and version were advanced by setVersNoUpcall
+	// and the user has not been told yet. The next update that may upcall
+	// delivers it, even if the czar confirms exactly what is stored.
+	upcallOwed bool
+
 	heard map[string]time.Time
 	sess  *Session
 
@@ -401,9 +406,18 @@ func (s *Czar) setVersAt(now time.Time, v *RMVersionTuple, list *ReliableMembers
 		s.t0 = now
 	}
 
+	// A silent update leaves an upcall owed. The NotCzar transition adopts
+	// the winner's roster from the czar key before it has pinged that czar,
+	// and counts on the first ping reply to produce the upcall. That reply
+	// can confirm exactly the roster already stored: the member is already
+	// listed, and a new source address alone no longer bumps the version.
+	if hashDiffers && !upcall {
+		s.upcallOwed = true
+	}
+
 	// but only upcall if members PeerIDs actually changed (or
-	// CzarLeaseEpoch, or WithinCzarVersion).
-	if !hashDiffers {
+	// CzarLeaseEpoch, or WithinCzarVersion), or one is still owed.
+	if !hashDiffers && !s.upcallOwed {
 		// done early, no change in the set of PeerNames and PeerIDs,
 		// so no upcall needed.
 		//vv("%v: no change in the set of peerIDs in ReliableMembershipList", s.name) // seen, good.
@@ -412,6 +426,7 @@ func (s *Czar) setVersAt(now time.Time, v *RMVersionTuple, list *ReliableMembers
 	if !upcall {
 		return
 	}
+	s.upcallOwed = false
 
 	callFrom := fmt.Sprintf("%v %v", fileLine(3), note)
 	//vv("end of setVers(v='%v') s.members is now '%v'). callFrom='%v'", v, s.members, callFrom)
@@ -699,7 +714,7 @@ func (s *Czar) handlePing(rr *pingReqReply) {
 		updated = true
 
 	} else {
-		if detailsChanged(det.Det, args.Det) {
+		if identityChanged(det.Det, args.Det) {
 			////vv("args.Name('%v') details have changed, updating PeerNames", args.Name)
 			det = args
 			updatedList = s.members.Clone()
@@ -710,6 +725,13 @@ func (s *Czar) handlePing(rr *pingReqReply) {
 
 		} else {
 			// lease-extension does not increment the Version.
+			// Neither does the same incarnation pinging from a new
+			// connection. Addr was replaced above with that connection's
+			// ephemeral source address; record it as routing metadata
+			// only. A version bump here would make every Hermes and
+			// ZeusDB replica run a full fenced view change although
+			// nobody joined or left.
+			det.Det.Addr = args.Det.Addr
 		}
 		////vv("args.Name '%v' already exists in PeerNames, det = '%v'", args.Name, det)
 	}
@@ -1831,7 +1853,11 @@ func removeTcp(s string) string {
 	}
 	return s
 }
-func detailsChanged(a, b *PeerDetail) bool {
+// identityChanged reports a change in who a member is or how peers reach
+// its listening service. Addr is deliberately not compared: the czar
+// overwrites it with the pinger connection's ephemeral source address, which
+// changes on every reconnect of an otherwise unchanged member.
+func identityChanged(a, b *PeerDetail) bool {
 	if a.Name != b.Name {
 		return true
 	}
@@ -1839,9 +1865,6 @@ func detailsChanged(a, b *PeerDetail) bool {
 		return true
 	}
 	if a.PeerID != b.PeerID {
-		return true
-	}
-	if a.Addr != b.Addr {
 		return true
 	}
 	if a.PeerServiceName != b.PeerServiceName {
