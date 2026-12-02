@@ -917,9 +917,16 @@ func Test1012_term_and_vote_durable_before_campaign(t *testing.T) {
 	if cand.state.CurrentTerm != 1 {
 		t.Fatalf("setup: expected to campaign for term 1, at %v", cand.state.CurrentTerm)
 	}
+	// Saving attached the candidate's store to its directory, and YogaDB
+	// admits one owner of a database directory at a time. Close it before
+	// the directory is opened again to see what is on disk.
+	cand.state.KVstore.Close()
 	saver2, onDisk, err := diskCfg.NewRaftStatePersistor(path, nil, true)
 	panicOn(err)
 	defer saver2.close()
+	if onDisk != nil {
+		defer onDisk.KVstore.Close()
+	}
 	if onDisk == nil || onDisk.CurrentTerm != 1 || onDisk.VotedFor != cand.PeerID {
 		var term int64
 		var voted string
@@ -1100,11 +1107,18 @@ func TestBootstrapSelfAddTakesFreshTermAndVote(t *testing.T) {
 	if !n.bootstrappedOrForcedMembership(tkt) {
 		t.Fatal("bootstrap request was not handled")
 	}
+	// Saving attached the node's store to its directory, and YogaDB admits
+	// one owner of a database directory at a time. Close it before the
+	// directory is opened again to see what is on disk.
+	n.state.KVstore.Close()
 	reopened, st, err := cfg.NewRaftStatePersistor(path, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reopened.close()
+	if st != nil {
+		defer st.KVstore.Close()
+	}
 	if n.role != LEADER || st.CurrentTerm != 8 || st.VotedFor != n.PeerID || st.HaveVotedTerm != 8 {
 		t.Fatalf("bootstrap role=%v durable term=%d vote=%q vote term=%d", n.role, st.CurrentTerm, st.VotedFor, st.HaveVotedTerm)
 	}
@@ -1304,6 +1318,10 @@ func TestVoterKeepsFirstCandidateInSameTermAfterRestart(t *testing.T) {
 	request(voter, "node_0")
 	request(voter, "node_1")
 	saver.close()
+	// The voter stops: its store goes with it. Saving attached it to its
+	// directory, and YogaDB admits one owner of a database directory at a
+	// time, so the restarted voter could not open it otherwise.
+	voter.state.KVstore.Close()
 
 	restarted := newVoter()
 	saver, state, err := cfg.NewRaftStatePersistor(path, nil, false)
