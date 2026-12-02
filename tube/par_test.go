@@ -3540,6 +3540,10 @@ func parLiveClusterState(t *testing.T, faults [][]int, down, lagging map[int]boo
 			t.Fatal(err)
 		}
 		saver.close()
+		// save attached the state's store to its directory. The node opens
+		// that directory when it starts, and YogaDB admits one owner of a
+		// database directory at a time: the fixture's handle goes first.
+		st.KVstore.Close()
 		inv, err := scanParWAL(path, cfg.ClusterID)
 		if err != nil {
 			t.Fatal(err)

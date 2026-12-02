@@ -58,7 +58,12 @@ func Test301_raftStatePersistorSaveLoad(t *testing.T) {
 		_, err = saver.save(state)
 		panicOn(err)
 
-		// check it immediately, file first file handle still open.
+		// save attached the state's store to its directory, and YogaDB
+		// admits one owner of a database directory at a time. Close it
+		// before the directory is opened again below.
+		state.KVstore.Close()
+
+		// check it immediately, the first persistor still open.
 		saver2, st2, err := cfg.NewRaftStatePersistor(path, nil, false)
 		panicOn(err)
 
@@ -78,6 +83,7 @@ func Test301_raftStatePersistorSaveLoad(t *testing.T) {
 			t.Fatalf("got = %v; want = %v", got, want)
 		}
 		saver2.close()
+		st2.KVstore.Close()
 	}
 	panicOn(saver.close())
 
