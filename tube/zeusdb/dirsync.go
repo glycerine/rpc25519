@@ -72,16 +72,25 @@ func (p *circuitPeer) pushDir(ctx context.Context, taker, addr, from, to string)
 		syncServicePrefix+p.svc.id, syncServicePrefix+taker, addr, from, to)
 }
 
+// canGive runs on the event loop. It reports whether this member can close
+// its database to push its directory to taker as the image of view.
+//
+// The conditions are those for a page of the image: this member holds
+// exactly what the view starts from. And its database is not in snapshot
+// mode, for a pre-copy it is giving: closed in that mode, the directory is
+// not the database. The taker then asks the next member.
+func (s *Service) canGive(taker string, view tube.RMVersionTuple) bool {
+	return s.m != nil && s.fatal() == nil && !s.giving && s.m.roster.Members[taker] != "" &&
+		s.m.roster.View.VersionEqual(&view) && s.m.pristine() && s.disk != nil && s.disk.onDisk() && !s.disk.frozen
+}
+
 // give serves a taker's request for this member's store directory.
 func (p *circuitPeer) give(c *rpc.Circuit, q syncRequest) (syncReply, bool) {
 	s := p.svc
 	taker := strings.TrimPrefix(c.RemoteServiceName, servicePrefix)
 	var from, addr string
 	if err := s.onLoop(p.ctx, func() {
-		// The same conditions as for a page of the image: this member holds
-		// exactly what the view starts from.
-		if s.m == nil || s.fatal() != nil || s.giving || s.m.roster.Members[taker] == "" ||
-			!s.m.roster.View.VersionEqual(&q.View) || !s.m.pristine() || s.disk == nil || !s.disk.onDisk() {
+		if !s.canGive(taker, q.View) {
 			return
 		}
 		s.giving = true
@@ -118,12 +127,14 @@ func (p *circuitPeer) syncDir(ctx context.Context, id, addr string, view tube.RM
 // takeDir replaces this replica's store by the directory of a member that
 // has installed the view target, and installs the view on it. It reports
 // whether the store was replaced. If no member could give its directory the
-// store is as it was, and the caller copies the image record by record.
+// store is as it was, and the caller copies the image record by record. That
+// is also so while this replica's database is in snapshot mode, for a
+// pre-copy it is giving: it is not closed in that mode.
 func (s *Service) takeDir(ctx context.Context, target Roster, plan Plan, mine Report, ids []string) (bool, error) {
 	var path, cluster, tablespace string
 	if err := s.onLoop(ctx, func() {
 		if s.observed == nil || !s.observed.View.VersionEqual(&target.View) || s.m != nil || s.fatal() != nil ||
-			s.disk == nil || !s.disk.onDisk() || s.giving {
+			s.disk == nil || !s.disk.onDisk() || s.giving || s.disk.frozen {
 			return
 		}
 		// Others may ask what this replica holds while its store is closed.

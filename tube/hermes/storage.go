@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/glycerine/greenpack/msgp"
 	"github.com/glycerine/rpc25519/tube"
+	"github.com/glycerine/rpc25519/tube/storesync"
 	"github.com/glycerine/vfs"
 	"github.com/glycerine/yogadb"
 )
@@ -38,6 +40,12 @@ type replicaStore struct {
 	noDisk bool
 	// lastInstall counts the keys the last install wrote and removed.
 	lastInstall installStats
+	// frozen says the database is in YogaDB's snapshot mode, for a pre-copy
+	// that this replica is giving (precopy.go). Its files then hold an
+	// earlier moment and what was written since is in a log beside them, so
+	// the directory is not to be pushed as the store, and the handle stays
+	// open until the mode has been left.
+	frozen bool
 }
 
 type installStats struct{ written, removed int }
@@ -69,6 +77,29 @@ func (d *replicaStore) resume() error {
 	db.AllowReads()
 	d.db = db
 	return nil
+}
+
+// leaveSnapshot takes db out of YogaDB's snapshot mode if it is in it, and
+// gives keep the log of what was written in that mode: files, in the order
+// to replay them, that are keep's from then on. A database that is in no
+// snapshot is left as it is.
+func leaveSnapshot(db *yogadb.FlexDB, keep func(log []string) error) error {
+	log, err := db.EndSnapshot()
+	switch {
+	case errors.Is(err, yogadb.ErrNoSnapshot), errors.Is(err, fs.ErrNotExist):
+		// In no snapshot. The second is what YogaDB says of the last one once
+		// its log has been taken away, which is what keep does.
+		return nil
+	case err != nil:
+		return err
+	}
+	err = keep(log)
+	// YogaDB made a directory for the log inside the database's own. Empty,
+	// it is of no use to either; while a file is left in it, it stays.
+	for _, p := range log {
+		os.Remove(filepath.Dir(p))
+	}
+	return err
 }
 
 // detach closes the database and gives up the lock, so that the directory
@@ -212,6 +243,13 @@ func (r *Replica) openStoreAs(path, cluster, tablespace string, noDisk, reopen, 
 		return err
 	}
 	d.db.AllowReads()
+	if !noDisk {
+		// A process that stopped while it was giving a pre-copy left its
+		// database in snapshot mode. Nobody is going to replay that log.
+		if err = leaveSnapshot(d.db, storesync.RemoveLog); err != nil {
+			return fmt.Errorf("leaving the snapshot mode that an earlier pre-copy left the database in: %w", err)
+		}
+	}
 	raw, found, _, _, err := d.db.Get("view")
 	if err != nil {
 		return err

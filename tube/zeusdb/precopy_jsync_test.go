@@ -14,13 +14,15 @@ import (
 	"github.com/glycerine/rpc25519/tube/storesync"
 )
 
-// Pre-copy over real TCP connections, real directories and real time: a
-// node copies the founder's megabyte while it is outside the roster and the
-// founder takes transactions, and then joins. The simulated-network tests
-// cover the protocol; this one covers the sockets, and it is where the time
-// the giver's database is closed for a snapshot is a real time. It waits out
-// real leases, so it is skipped with -short.
-func TestPrecopyOverTCP(t *testing.T) {
+// Pre-copy by jsync over real rpc25519 connections, real directories and
+// real time: a node copies the founder's megabyte while it is outside the
+// roster and the founder takes transactions, and then joins. Everything
+// travels through the jsync API, on whatever transport rpc25519 is
+// configured for. The simulated-network tests cover the protocol; this one
+// covers a real network, and it is where the time a transaction takes at a
+// member that is giving a pre-copy is a real time. It waits out real leases,
+// so it is skipped with -short.
+func TestPrecopyByJsyncOverRealConnections(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits out real membership leases")
 	}
@@ -67,57 +69,57 @@ func TestPrecopyOverTCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
-	// First against a founder that allows its database to be closed for no
-	// time at all. Where the filesystem clones, a snapshot takes none and is
-	// given. Where the files have to be copied, the founder says so without
-	// closing anything, and the node has no pre-copy: it would join as any
-	// new member does.
 	var path string
-	var limit time.Duration
-	_ = a.onLoop(t.Context(), func() { path, limit = a.disk.path, a.snapshotLimit })
-	if limit != storesync.DefaultSnapshotLimit {
-		t.Fatalf("a member's snapshot limit is %v by default; want %v", limit, storesync.DefaultSnapshotLimit)
-	}
-	_, pre, err := storesync.EstimateSnapshot(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pre.Cloned < pre.Files {
-		_ = a.onLoop(t.Context(), func() { a.snapshotLimit = time.Nanosecond })
-		stats, err := Precopy(ctx, t.Name(), &c, storesync.PrecopyConfig{})
-		if err == nil || !strings.Contains(err.Error(), storesync.ErrSnapshotSlow.Error()) || len(stats.Rounds) != 0 {
-			t.Fatalf("pre-copy from a member that may not close its database long enough to copy its store: %+v, %v", stats, err)
-		}
-		t.Logf("refused: %v", err)
-		var gave int
-		var serving bool
-		var failed error
-		_ = a.onLoop(t.Context(), func() {
-			gave, serving, failed = a.lastSnapshot.Files, a.leased(), a.fatal()
-			a.snapshotLimit = limit
-		})
-		if gave != 0 || !serving || failed != nil {
-			t.Fatalf("a member that refused a pre-copy: made a snapshot of %d files, serving %t, error %v", gave, serving, failed)
-		}
-		if left, _ := filepath.Glob(path + ".*"); len(left) != 0 {
-			t.Fatalf("a refused pre-copy left %v beside the member's store", left)
-		}
-		if storesync.PrecopyGiver(filepath.Join(c.DataDir, filepath.Base(path))) != "" {
-			t.Fatal("a refused pre-copy left the node a pre-copy")
-		}
-	}
+	_ = a.onLoop(t.Context(), func() { path = a.disk.path })
 
-	stats, err := Precopy(ctx, t.Name(), &c, storesync.PrecopyConfig{Rounds: 2, Settle: 64 << 10})
-	if err != nil || stats.Skipped != "" || len(stats.Rounds) == 0 {
+	// The founder takes transactions for as long as the node pre-copies. Its
+	// database is not closed for any of it, so none of them waits for long.
+	stopWrites, writes := make(chan struct{}), make(chan [2]time.Duration, 1)
+	go func() {
+		var n, slowest time.Duration
+		for i := 0; ; i++ {
+			select {
+			case <-stopWrites:
+				writes <- [2]time.Duration{n, slowest}
+				return
+			default:
+			}
+			began := time.Now()
+			_, err := a.Transact(t.Context(), Transaction{txPut(fmt.Sprintf("during-%04d", i), fmt.Sprintf("written while the node pre-copied, %d", i))})
+			if err != nil {
+				t.Errorf("a transaction at the founder while it gave a pre-copy: %v", err)
+				writes <- [2]time.Duration{n, slowest}
+				return
+			}
+			n, slowest = n+1, max(slowest, time.Since(began))
+		}
+	}()
+	stats, err := Precopy(ctx, t.Name(), &c, storesync.PrecopyConfig{Rounds: 2, Settle: 1})
+	close(stopWrites)
+	during := <-writes
+	if err != nil || stats.Skipped != "" || len(stats.Rounds) != 2 {
 		t.Fatalf("pre-copy: %+v, %v", stats, err)
 	}
 	for i, r := range stats.Rounds {
-		t.Logf("round %d: %d bytes sent in %v; the giver's database was closed for %v to snapshot %d files, %d bytes (%d cloned)",
-			i+1, r.Sent, r.Took, r.Snapshot.Paused, r.Snapshot.Files, r.Snapshot.Bytes, r.Snapshot.Cloned)
+		t.Logf("round %d: %d bytes sent in %v; %d files of %d bytes, and a log of %d bytes in %d files",
+			i+1, r.Sent, r.Took, r.Files, r.Bytes, r.Log, r.Segments)
 	}
+	t.Logf("%d transactions were answered while the founder gave the pre-copy; the slowest took %v", int64(during[0]), during[1])
 	whole := stats.Rounds[0].Sent
-	if whole < records*size || stats.Rounds[0].Snapshot.Paused <= 0 {
-		t.Fatalf("first round %+v; want the %d-byte store, from a snapshot that took time", stats.Rounds[0], records*size)
+	if whole < records*size || stats.Rounds[0].Log == 0 {
+		t.Fatalf("first round %+v; want the %d-byte store, and a log of what was written meanwhile", stats.Rounds[0], records*size)
+	}
+	if during[0] == 0 || during[1] > 5*time.Second {
+		t.Fatalf("%d transactions were answered while the founder gave the pre-copy, the slowest in %v", int64(during[0]), during[1])
+	}
+	var frozen, serving bool
+	var failed error
+	_ = a.onLoop(t.Context(), func() { frozen, serving, failed = a.disk.frozen, a.leased(), a.fatal() })
+	if frozen || !serving || failed != nil {
+		t.Fatalf("the founder after the pre-copy: in snapshot mode %t, serving %t, error %v", frozen, serving, failed)
+	}
+	if left := append(snapshotLeft(path), beside(path)...); len(left) != 0 {
+		t.Fatalf("left in or beside the founder's store: %v", left)
 	}
 	var after tube.RMVersionTuple
 	var members int
@@ -151,6 +153,13 @@ func TestPrecopyOverTCP(t *testing.T) {
 		got := tx(b, Transaction{txGet(fmt.Sprintf("key-%02d", i))})
 		if got.Before[0] == nil || string(got.Before[0].Val) != strings.Repeat(want, size) {
 			t.Fatalf("the joining member holds the wrong key-%02d", i)
+		}
+	}
+	for i := range int(during[0]) {
+		want := fmt.Sprintf("written while the node pre-copied, %d", i)
+		got := tx(b, Transaction{txGet(fmt.Sprintf("during-%04d", i))})
+		if got.Before[0] == nil || string(got.Before[0].Val) != want {
+			t.Fatalf("the joining member lacks during-%04d, answered while it pre-copied", i)
 		}
 	}
 	tx(b, Transaction{txPut("after", "join")})

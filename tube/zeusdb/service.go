@@ -50,15 +50,6 @@ type Service struct {
 	taking   *Report
 	gate     storesync.Gate
 	lastSync syncStats
-	// lastSnapshot is what the last pre-copy this replica gave cost it
-	// (precopy.go).
-	lastSnapshot storesync.SnapshotStats
-	// snapshotLimit is the longest this member closes its database to give a
-	// pre-copy; zero for no limit.
-	snapshotLimit time.Duration
-	// whileClosed, if set, runs while the database is closed for a
-	// snapshot. Tests use it to make a snapshot take long.
-	whileClosed func()
 	// exchanges is the state of this member's exchange with each peer in
 	// the current view. Only the event loop touches it.
 	exchanges map[string]*peerExchange
@@ -83,17 +74,6 @@ type ConfigZeus struct {
 	// service vouches for no empty replica but the founder. It is meant for
 	// comparing throughput against memory-only systems.
 	RAM_only bool
-
-	// PrecopyPause is the longest this member keeps its database closed to
-	// make the snapshot that a node about to join pre-copies (precopy.go).
-	// The member answers nothing in that time, and every write in the
-	// tablespace waits for it. Where the filesystem can clone files (APFS,
-	// btrfs, XFS made with reflink=1) a snapshot takes milliseconds whatever
-	// the size of the store, and this never matters. Where it cannot, the
-	// files are copied, and a store too large to copy in this time is not
-	// given: the node that asked joins without a pre-copy. Zero means
-	// storesync.DefaultSnapshotLimit; negative means no limit.
-	PrecopyPause time.Duration
 }
 
 // ramImage is what a RAM-only replica has in place of its store's header.
@@ -178,12 +158,7 @@ func Attach(ctx context.Context, m *tube.RMember, cfg ConfigZeus) (*Service, err
 	}
 	id := m.TubeClient().GetMyPeerDetail().PeerID
 	s := &Service{id: id, member: m, period: cfg.Retry, events: make(chan func()), done: make(chan struct{}),
-		snapshotLimit: cfg.PrecopyPause, exchanges: make(map[string]*peerExchange)}
-	if cfg.PrecopyPause == 0 {
-		s.snapshotLimit = storesync.DefaultSnapshotLimit
-	} else if cfg.PrecopyPause < 0 {
-		s.snapshotLimit = 0
-	}
+		exchanges: make(map[string]*peerExchange)}
 	if cfg.RAM_only {
 		// Like a store that this incarnation has opened and not installed.
 		s.ram = &ramImage{view: diskView{Cluster: m.Cfg.ClusterID, Tablespace: m.TableSpace, Joined: []string{id}}}

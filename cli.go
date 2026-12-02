@@ -215,10 +215,14 @@ func (c *Client) runClientMain(serverAddr string, tcp_only bool, certPath string
 
 		return
 	}
+	// Under c.mut: Close reads these, and it can run while this client is
+	// still connecting (StartWithCtx calls it when its context is cancelled).
+	c.mut.Lock()
 	c.isTLS = true
 	// do this before signaling on c.connected, else tests will race and panic
 	// not having a connection
 	c.conn = nconn
+	c.mut.Unlock()
 
 	conn := nconn.(*tls.Conn) // docs say this is for sure.
 
@@ -308,14 +312,22 @@ func (c *Client) runClientTCP(serverAddr string) {
 
 	c.setLocalAddr(conn)
 
+	// in runClientTCP() here. Before the select below, as in the TLS path: a
+	// client that is closed while it connects returns there, and must still
+	// close what it dialed.
+	defer conn.Close()
+
+	// Under c.mut: Close reads these, and it can run while this client is
+	// still connecting (StartWithCtx calls it when its context is cancelled).
+	c.mut.Lock()
 	c.isTLS = false
 	c.conn = conn
+	c.mut.Unlock()
 	select {
 	case c.connected <- nil:
 	case <-c.halt.ReqStop.Chan:
 		return
 	}
-	defer conn.Close() // in runClientTCP() here.
 	if !c.cfg.QuietTestMode {
 		alwaysPrintf("connected to server %s", serverAddr)
 	}
@@ -2097,11 +2109,18 @@ func (c *Client) Close() error {
 	//c.halt.StopTreeAndWaitTilDone(500*time.Millisecond, nil, nil) // tube/membership_test.go 403 deadlocks on a bunch of mutexes.
 	c.halt.ReqStop.Close() // no 403 deadlock.
 
+	// A client can be closed while it is still connecting. The connecting
+	// goroutine assigns these under c.mut. If it has not yet, it finds the
+	// halt requested above and closes its own connection as it returns.
+	c.mut.Lock()
+	conn, quicConn, isQUIC := c.conn, c.quicConn, c.isQUIC
+	c.mut.Unlock()
+
 	if c.cfg.UseQUIC {
-		if c.isQUIC && c.quicConn != nil {
+		if isQUIC && quicConn != nil {
 			// try to tell server we are gone before
 			// we tear down the communication framework.
-			c.quicConn.CloseWithError(0, "")
+			quicConn.CloseWithError(0, "")
 			//vv("cli quicConn.CloseWithError(0) sent.")
 		}
 		c.cfg.shared.mut.Lock()
@@ -2122,12 +2141,12 @@ func (c *Client) Close() error {
 		// This is critical to not leak sockets and all
 		// of their machinery (rwPair, encryption buffers, etc);
 		// and to let the server side cleanup as well.
-		if !isNil(c.conn) {
-			nc, ok := c.conn.(net.Conn)
+		if !isNil(conn) {
+			nc, ok := conn.(net.Conn)
 			if ok {
 				nc.Close()
 			} else {
-				alwaysPrintf("%v: hmm in Client.Close(): how to close a %T ?", c.name, c.conn)
+				alwaysPrintf("%v: hmm in Client.Close(): how to close a %T ?", c.name, conn)
 			}
 		}
 	}

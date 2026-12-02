@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,45 +24,49 @@ import (
 // node that restarts on a nearly current store that is short. A new node
 // needs everything, and a large database takes hours.
 //
-// So a node that is about to join first copies a member's store directory
-// while it is still outside the roster. That is the pre-copy, named for the
-// first phase of a virtual machine's live migration, which this is: copy
-// while the source runs, stop it only for what changed meanwhile. (It is not
-// a "shadow replica", which in Tube is a replica that receives every update.
-// A node that pre-copies receives none. It is in no roster, nobody waits for
-// it, and it acknowledges nothing.)
+// So a node that is about to join first copies a member's store while it is
+// still outside the roster. That is the pre-copy, named for the first phase
+// of a virtual machine's live migration, which this is: copy while the
+// source runs, stop it only for what changed meanwhile. (It is not a "shadow
+// replica", which in Tube is a replica that receives every update. A node
+// that pre-copies receives none. It is in no roster, nobody waits for it,
+// and it acknowledges nothing.)
 //
-// The source has to be a complete and still image: jsync checks every file
-// it rebuilds against a checksum of the giver's file, so a file that changes
-// while it is read fails the push, and a directory copied while the database
-// writes to it would hold half of an update. A serving member's database is
-// neither complete on disk nor still. So the giver closes its database
-// handle, which leaves the directory a complete image, makes a snapshot of
-// the directory beside it (Snapshot), opens the database again and carries
-// on. The push reads only the snapshot. The data plane waits for as long as
-// the database is closed, under the lock that already orders its writes, so
-// nothing is refused or lost; it is late.
+// The member that gives it is serving. jsync needs files that do not change
+// under it, and a database's files, copied while it writes to them, hold
+// half of an update. So the giver puts its database into YogaDB's snapshot
+// mode (BeginSnapshot; SNAPSHOT_MODE.md in yogadb says how it works). From
+// that call on the database's files are one durable moment of it and nothing
+// writes to them. The database goes on serving, reads and writes alike, and
+// keeps what is written in a log of its own beside them. The giver pushes
+// the frozen files with jsync, for as long as that takes. Then it ends
+// snapshot mode (EndSnapshot): YogaDB folds what it logged into the
+// database's files and hands the giver a log of everything that was written
+// between the two calls, as files. The giver pushes those as well, and the
+// node replays them on its copy (InjestSnapshotWAL). What the node then
+// holds is the giver's database as it was when the push of its files ended,
+// not as it was when that push began.
 //
-// How long that is depends on the filesystem. Where it can clone a file
-// (APFS; btrfs; XFS made with reflink=1) the snapshot shares the store's
-// blocks copy-on-write and takes the same time whatever the size. Where it
-// cannot (ext4; XFS made with reflink=0) every file is copied, and the pause
-// is the time to copy the store on the giver's own disk.
+// The giver's database is never closed for this and nothing waits for it.
+// What it pays is the reading of its files, and, when it leaves snapshot
+// mode after having been written to, a second writing of them by YogaDB: it
+// needs free space of the size of its store, and does not begin without
+// (roomToEnd).
 //
 // The node keeps what it was given beside its store, in a pre-copy
-// directory, and repeats the push until one sends little (PrecopyConfig).
-// Each round sends only what differs from the round before. Then it joins.
-// The view change that admits it gives it the store directory in the usual
-// way, from a member whose database is closed for the push, and that push
-// starts from the pre-copy (Stage): only what changed since the last round
-// crosses the network while the tablespace is closed.
+// directory, and repeats the round while the giver logs much during one
+// (PrecopyConfig). Then it joins. The view change that admits it gives it
+// the store directory in the usual way, from a member whose database is
+// closed for the push, and that push starts from the pre-copy (Stage): only
+// what differs crosses the network while the tablespace is closed.
 //
-// The pre-copy is never opened as a database and never becomes a store by
-// itself. It is a member's store as of some moment in a view the node was
-// not in; a replica that reported holding it would be taken for a witness of
-// that view, which it is not. It is only what jsync starts from. The store
-// that the node ends up with is, byte for byte, the directory of a member
-// that has installed the view, whatever the pre-copy held.
+// The pre-copy is opened as a database for one thing, to replay the giver's
+// log, by the node that pre-copies and where it lies. It never becomes a
+// store by itself. It is a member's store as of some moment in a view the
+// node was not in; a replica that reported holding it would be taken for a
+// witness of that view, which it is not. It is only what jsync starts from.
+// The store that the node ends up with is, byte for byte, the directory of a
+// member that has installed the view, whatever the pre-copy held.
 
 const (
 	snapshotMark = ".snap-"
@@ -69,33 +74,25 @@ const (
 	// A pre-copy directory holds the files and the name of who gave them.
 	precopyFiles = "store"
 	precopyFrom  = "giver"
+	// A giver's scratch directory holds names for its frozen files, and
+	// then the log.
+	viewDir = "files"
+	logDir  = "log"
 )
-
-// SnapshotStats says what a snapshot cost its giver.
-type SnapshotStats struct {
-	Files int
-	Bytes int64
-	// Cloned counts the files that were taken as copy-on-write clones. The
-	// others were copied.
-	Cloned int
-	// Paused is how long the database was closed for the snapshot. The
-	// member that closes it fills this in.
-	Paused time.Duration
-}
 
 // reflink makes dst a copy-on-write clone of src. It is set on the systems
 // that have a call for that (clone_linux.go, clone_darwin.go) and is nil on
 // every other, Windows among them. Where it is set it still fails on a
-// filesystem that cannot clone. Nothing calls it but snapshotFile, which
-// copies in both cases.
+// filesystem that cannot clone. Nothing calls it but ownCopy, which copies
+// in both cases.
 var reflink func(src, dst string) error
 
-// snapshotFile makes dst an independent copy of src, and reports whether it
-// is a copy-on-write clone. A clone is tried first; a plain copy is the
-// fallback on every system: where there is no call to clone with, and where
-// the filesystem refuses it. canClone remembers a refusal, so that the next
-// file is not asked for. A copy stops at the deadline, if there is one.
-func snapshotFile(src, dst string, mode fs.FileMode, canClone *bool, deadline time.Time) (cloned bool, err error) {
+// ownCopy makes dst an independent copy of src, and reports whether it is a
+// copy-on-write clone. A clone is tried first; a plain copy is the fallback
+// on every system: where there is no call to clone with, and where the
+// filesystem refuses it. canClone remembers a refusal, so that the next file
+// is not asked for.
+func ownCopy(src, dst string, mode fs.FileMode, canClone *bool) (cloned bool, err error) {
 	if *canClone && reflink != nil {
 		if reflink(src, dst) == nil {
 			return true, nil
@@ -103,67 +100,172 @@ func snapshotFile(src, dst string, mode fs.FileMode, canClone *bool, deadline ti
 		*canClone = false
 		os.Remove(dst) // whatever the refused clone left
 	}
-	_, err = copyFile(src, dst, mode, deadline, 0)
+	_, err = copyFile(src, dst, mode)
 	return false, err
 }
 
-// ErrSnapshotSlow says that a snapshot was not made, or was given up,
-// because making it would have kept the database closed for longer than the
-// member allows. That happens only where the filesystem cannot clone and
-// the store is large.
-var ErrSnapshotSlow = errors.New("a snapshot would keep the database closed for too long")
-
-// DefaultSnapshotLimit is how long a member lets a snapshot take unless it
-// is configured otherwise. Cloning takes milliseconds whatever the size, so
-// the limit only ever stops a copy. A member whose database is closed for
-// this long answers nothing meanwhile, and every write in its tablespace
-// waits for it.
-const DefaultSnapshotLimit = 5 * time.Second
-
-// Snapshot makes a directory beside dir that holds an independent copy of
-// each of dir's files, and returns its path. The caller has closed whatever
-// writes to dir, so the snapshot is one moment of all of them; it may open
-// it again as soon as Snapshot returns.
-//
-// A file is cloned where the filesystem can do that and copied where it
-// cannot. It is never hard-linked, as Stage does: a database rewrites its
-// files in place, and a second name for the same file would change with it.
-//
-// If limit is positive and the snapshot is not complete after that long, it
-// is given up and removed, and the error is ErrSnapshotSlow. EstimateSnapshot
-// says beforehand, without anything being closed, whether that will happen.
-func Snapshot(dir string, limit time.Duration) (snap string, stats SnapshotStats, err error) {
-	dir = filepath.Clean(dir)
-	snap = dir + snapshotMark + rpc.NewCryRandSuffix()
-	if err = os.Mkdir(snap, 0700); err != nil {
-		return "", stats, err
+// copyFile copies src to dst, which must not exist, and returns the bytes
+// copied.
+func copyFile(src, dst string, mode fs.FileMode) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
 	}
-	var deadline time.Time
-	if limit > 0 {
-		deadline = time.Now().Add(limit)
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(out, in)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return n, err
+}
+
+// moveFile gives the file src the name dst: by renaming it, or, where the
+// two are not on one filesystem, by copying it and removing it.
+func moveFile(src, dst string, mode fs.FileMode) error {
+	if os.Rename(src, dst) == nil {
+		return nil
+	}
+	if _, err := copyFile(src, dst, mode); err != nil {
+		os.Remove(dst)
+		return err
+	}
+	return os.Remove(src)
+}
+
+// viewFile gives the frozen file src a name at dst for a push to read: a
+// second name for the same file where the filesystem has those (stageFile),
+// and a copy of it where it has not. Either is one moment of the file,
+// because nothing writes to it while its database is in snapshot mode. A
+// second name stays that moment even if the store directory is replaced
+// meanwhile, which a path into the directory would not.
+func viewFile(src, dst string, mode fs.FileMode, canClone *bool) error {
+	if stageFile(src, dst) == nil {
+		return nil
+	}
+	os.Remove(dst)
+	_, err := ownCopy(src, dst, mode, canClone)
+	return err
+}
+
+// viewOf names each of files in the new directory view (viewFile). It
+// returns the names, which are the files' own, and their size together.
+func viewOf(files []string, view string) (names []string, size int64, err error) {
+	if len(files) == 0 {
+		return nil, 0, errors.New("the database froze no files")
+	}
+	if err = os.Mkdir(view, 0700); err != nil {
+		return nil, 0, err
 	}
 	canClone := true
-	err = eachFile(dir, func(rel string, info fs.FileInfo) error {
-		to := filepath.Join(snap, rel)
-		if info.IsDir() {
-			return os.Mkdir(to, 0700)
+	for _, f := range files {
+		info, err := os.Stat(f)
+		if err != nil {
+			return nil, 0, err
 		}
-		stats.Files++
-		stats.Bytes += info.Size()
-		cloned, err := snapshotFile(filepath.Join(dir, rel), to, info.Mode().Perm(), &canClone, deadline)
-		if cloned {
-			stats.Cloned++
+		name := filepath.Base(f)
+		if !info.Mode().IsRegular() || slices.Contains(names, name) {
+			return nil, 0, fmt.Errorf("%q cannot be given: it is no file, or is listed twice", f)
 		}
-		return err
-	})
-	if err != nil {
-		os.RemoveAll(snap)
-		if errors.Is(err, ErrSnapshotSlow) {
-			err = fmt.Errorf("%w: the store's files could not be copied within %v", ErrSnapshotSlow, limit)
+		if err = viewFile(f, filepath.Join(view, name), info.Mode().Perm(), &canClone); err != nil {
+			return nil, 0, err
 		}
-		return "", stats, err
+		names = append(names, name)
+		size += info.Size()
 	}
-	return snap, stats, nil
+	return names, size, nil
+}
+
+// logName names the i-th file of a log on its way from a giver to a node.
+// The order of the names is the order to replay them in.
+func logName(i int) string { return fmt.Sprintf("%08d.log", i) }
+
+// moveLog moves the files of log into the directory to, as logName names
+// them, and returns how many there are and their size together. If it
+// cannot, none is left where it was.
+func moveLog(log []string, to string) (n int, size int64, err error) {
+	for i, p := range log {
+		info, err := os.Stat(p)
+		if err == nil {
+			err = moveFile(p, filepath.Join(to, logName(i)), info.Mode().Perm())
+		}
+		if err != nil {
+			RemoveLog(log[i:])
+			return n, size, err
+		}
+		n++
+		size += info.Size()
+	}
+	return n, size, nil
+}
+
+// RemoveLog removes the files of a log that nobody is going to replay: that
+// of a round whose push failed, and that of a database that is found in
+// snapshot mode when it is opened, left there by a process that stopped
+// while it was giving a pre-copy.
+func RemoveLog(log []string) error {
+	var first error
+	for _, p := range log {
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// freeSpace says how many bytes this process may still write to the
+// filesystem that holds dir. It is set on the systems that have a call for
+// that (space_statfs.go, space_windows.go) and is nil on any other. Nothing
+// calls it but roomToEnd, which takes it that there is room where it cannot
+// ask.
+var freeSpace func(dir string) (int64, error)
+
+// endReserve is what a giver wants free beyond what leaving snapshot mode
+// takes, and roomEvery how often it looks while it pushes.
+const endReserve = 64 << 20
+
+var roomEvery = 2 * time.Second
+
+// roomToEnd reports an error if the database in dir may be short of the room
+// it needs to leave snapshot mode. frozen is the size of the files it froze.
+// EndSnapshot writes those a second time, with what was logged since folded
+// in, and writes the log that it hands over; so the room is the frozen files
+// once more and, twice, what the directory has grown by since.
+//
+// A giver asks before it lets a push begin and while the push runs, and
+// ends the snapshot while it still can. A database that cannot leave
+// snapshot mode keeps logging until its disk is full.
+func roomToEnd(dir string, frozen int64) error {
+	if freeSpace == nil {
+		return nil
+	}
+	free, err := freeSpace(dir)
+	if err != nil {
+		return nil // no telling
+	}
+	grown := max(0, dirSize(dir)-frozen)
+	if need := frozen + 2*grown + endReserve; free < need {
+		return fmt.Errorf("%d bytes are free on the store's disk, and its database may need %d to leave snapshot mode again", free, need)
+	}
+	return nil
+}
+
+// dirSize is the size of the files under dir together. Files come and go
+// under a database that is running; what cannot be read is not counted.
+func dirSize(dir string) (size int64) {
+	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || !d.Type().IsRegular() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			size += info.Size()
+		}
+		return nil
+	})
+	return size
 }
 
 // eachFile calls fn for every directory and regular file under dir, parents
@@ -188,98 +290,60 @@ func eachFile(dir string, fn func(rel string, info fs.FileInfo) error) error {
 	})
 }
 
-// copyBlock is how much of a file is copied between looks at the clock.
-const copyBlock = 8 << 20
-
-// copyFile copies src to dst, which must not exist. With a deadline, it
-// stops when the deadline has passed and reports ErrSnapshotSlow. With a
-// positive most, it copies no more than that many bytes. It returns the
-// bytes copied.
-func copyFile(src, dst string, mode fs.FileMode, deadline time.Time, most int64) (int64, error) {
-	in, err := os.Open(src)
+// keepOnly removes from dir everything but the files named, and reports an
+// error unless each of those is there. A node does this to the directory it
+// was pushed a member's frozen files into, before its database opens it:
+// YogaDB keeps a record of the mode a database is in beside the database's
+// files, and one that the directory started with, from the store of an
+// earlier life or from the round before, says nothing true about these.
+func keepOnly(dir string, names []string) error {
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-	if err != nil {
-		return 0, err
-	}
-	var done int64
-	for err == nil && (most <= 0 || done < most) {
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			err = ErrSnapshotSlow
-			break
+	found := 0
+	for _, e := range entries {
+		if e.Type().IsRegular() && slices.Contains(names, e.Name()) {
+			found++
+			continue
 		}
-		var n int64
-		n, err = io.CopyN(out, in, copyBlock)
-		done += n
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
 	}
-	if err == io.EOF {
-		err = nil
+	if found == 0 || found != len(names) {
+		return fmt.Errorf("the directory holds %d of the %d files it was to be given", found, len(names))
 	}
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	return done, err
+	return nil
 }
 
-// probeBytes is how much of a store EstimateSnapshot copies to find out how
-// fast the disk copies.
-const probeBytes = 64 << 20
-
-// EstimateSnapshot says how long Snapshot would take for dir, and what it
-// would hold, without making one and with nothing closed: zero if the
-// filesystem clones (stats.Cloned is then stats.Files), and otherwise the
-// time to copy the store, at the rate at which a sample of its largest file
-// was just copied. A member asks before it closes its database, and does
-// not close it for a snapshot that it would have to give up.
-//
-// The files may be written to meanwhile. Only their sizes and the speed of
-// the disk are of interest.
-func EstimateSnapshot(dir string) (est time.Duration, stats SnapshotStats, err error) {
-	dir = filepath.Clean(dir)
-	var largest string
-	var size int64
-	var mode fs.FileMode
-	err = eachFile(dir, func(rel string, info fs.FileInfo) error {
+// unshare gives dir a file of its own wherever it has only a second name
+// for a file of basis, which is what a staging directory has for every file
+// that a push found no different (linkTree). A push never writes to those.
+// Replaying a log does: it writes to the database's files where they are,
+// and through a second name it would write to basis too, which is the store
+// the node still has, or the pre-copy it keeps if this round fails.
+func unshare(dir, basis string) error {
+	if basis == "" {
+		return nil
+	}
+	canClone := true
+	return eachFile(dir, func(rel string, info fs.FileInfo) error {
 		if info.IsDir() {
 			return nil
 		}
-		stats.Files++
-		stats.Bytes += info.Size()
-		if largest == "" || info.Size() > size {
-			largest, size, mode = filepath.Join(dir, rel), info.Size(), info.Mode().Perm()
+		other, err := os.Stat(filepath.Join(basis, rel))
+		if err != nil || !os.SameFile(info, other) {
+			return nil
 		}
-		return nil
+		path := filepath.Join(dir, rel)
+		own := path + ".own"
+		if _, err := ownCopy(path, own, info.Mode().Perm(), &canClone); err != nil {
+			os.Remove(own)
+			return err
+		}
+		return os.Rename(own, path)
 	})
-	if err != nil || stats.Files == 0 {
-		return 0, stats, err
-	}
-	// Beside the store, as the snapshot will be: the same filesystem.
-	probe := dir + snapshotMark + "probe-" + rpc.NewCryRandSuffix()
-	if err = os.Mkdir(probe, 0700); err != nil {
-		return 0, stats, err
-	}
-	defer os.RemoveAll(probe)
-	sample := filepath.Join(probe, "sample")
-	if reflink != nil {
-		if reflink(largest, sample) == nil {
-			stats.Cloned = stats.Files
-			return 0, stats, nil
-		}
-		os.Remove(sample)
-	}
-	start := time.Now()
-	n, err := copyFile(largest, sample, mode, time.Time{}, probeBytes)
-	took := time.Since(start)
-	if err != nil {
-		return 0, stats, err
-	}
-	if n == 0 || took <= 0 {
-		return 0, stats, nil // nothing to copy to speak of
-	}
-	return time.Duration(float64(took) * float64(stats.Bytes) / float64(n)), stats, nil
 }
 
 // linkTree gives every file under from a second name under to, which exists
@@ -381,30 +445,45 @@ type Names struct {
 	Precopy string
 }
 
-// Source is a member that gives pre-copies of its store directory.
+// Source is a member that gives pre-copies of its store.
 type Source struct {
 	Srv   *rpc.Server
 	Base  string // the base server name of the clients it dials
 	Names Names
 	ID    string
-	// Snapshot closes the member's database, calls Snapshot on its store
-	// directory, opens the database again, and returns the snapshot. It
-	// refuses if the member has no directory to give or is not in a state to
-	// close it.
-	Snapshot func(ctx context.Context) (dir string, stats SnapshotStats, err error)
+	// Begin puts the member's database into snapshot mode. It returns the
+	// store directory and the absolute paths of the files that now hold one
+	// moment of the database, and that nothing writes to before End. It
+	// refuses if the member has no directory or is not in a state to give
+	// one.
+	Begin func(ctx context.Context) (dir string, files []string, err error)
+	// End takes the database out of snapshot mode again. It gives keep the
+	// log of what was written since Begin: files, in the order to replay
+	// them, that are keep's to move or to remove, and that lie in the store
+	// directory until it has. Only when keep has returned may the member
+	// close its database or give its directory to anyone. End follows every
+	// Begin that succeeded, whatever became of the push.
+	End func(ctx context.Context, keep func(log []string) error) error
 }
 
-// precopyAsk asks a member to push a snapshot of its store directory into
-// Dir on the node whose server is at Addr and whose jsync side listens as
-// Sync.
+// precopyAsk asks a member to push its database's frozen files into Dir, and
+// then the log of what it wrote meanwhile into LogDir, on the node whose
+// server is at Addr and whose jsync side listens as Sync.
 type precopyAsk struct {
-	Dir, Addr, Sync string
+	Dir, LogDir, Addr, Sync string
 }
 
 type precopyAnswer struct {
-	Err      string
-	Sent     int64
-	Snapshot SnapshotStats
+	Err  string
+	Sent int64 // bytes that crossed the network
+	// Files are the names in Dir of the files the member froze, and Bytes
+	// their size together.
+	Files []string
+	Bytes int64
+	// Segments is how many files of log are in LogDir, named by logName,
+	// and LogBytes their size together.
+	Segments int
+	LogBytes int64
 }
 
 const (
@@ -412,8 +491,9 @@ const (
 	answerOp
 )
 
-// errBusy is the answer of a member that is already giving a pre-copy.
-// Each one costs it a snapshot and a reading of its whole store.
+// errBusy is the answer of a member that is already giving a pre-copy. Each
+// one has it read its whole store, and write it again if it is written to
+// meanwhile.
 const errBusy = "busy with another pre-copy"
 
 // ServePrecopy registers src to answer pre-copy requests on its server. It
@@ -424,7 +504,7 @@ const errBusy = "busy with another pre-copy"
 // rpc25519 has authenticated, and that is all that is asked of it: whoever
 // may connect to a member may be given what it holds.
 func ServePrecopy(src Source) error {
-	if src.Srv == nil || src.ID == "" || src.Snapshot == nil || src.Names.Sync == "" || src.Names.Precopy == "" {
+	if src.Srv == nil || src.ID == "" || src.Begin == nil || src.End == nil || src.Names.Sync == "" || src.Names.Precopy == "" {
 		return errors.New("invalid pre-copy source")
 	}
 	busy := new(atomic.Bool)
@@ -490,8 +570,12 @@ func (src Source) answer(ctx context.Context, myPeer *rpc.LocalPeer, c *rpc.Circ
 	}
 }
 
+// give runs one round for the node at the other end of c: snapshot mode,
+// the push of the frozen files, the end of snapshot mode, the push of the
+// log.
 func (src Source) give(ctx context.Context, c *rpc.Circuit, q precopyAsk, busy *atomic.Bool) (a precopyAnswer) {
-	if q.Addr == "" || q.Sync == "" || !filepath.IsAbs(q.Dir) {
+	if q.Addr == "" || q.Sync == "" || !filepath.IsAbs(q.Dir) || !filepath.IsAbs(q.LogDir) ||
+		filepath.Clean(q.Dir) == filepath.Clean(q.LogDir) {
 		a.Err = "invalid pre-copy request"
 		return
 	}
@@ -500,29 +584,103 @@ func (src Source) give(ctx context.Context, c *rpc.Circuit, q precopyAsk, busy *
 		return
 	}
 	defer busy.Store(false)
-	snap, stats, err := src.Snapshot(ctx)
-	a.Snapshot = stats
+	dir, files, err := src.Begin(ctx)
 	if err != nil {
-		a.Err = fmt.Sprintf("no snapshot of the store directory: %v", err)
+		a.Err = fmt.Sprintf("its database was not put into snapshot mode: %v", err)
 		return
 	}
-	defer Discard(snap)
-	// The push is for whoever is at the other end of this circuit, and ends
-	// with it.
-	pushing, cancel := context.WithTimeout(ctx, Timeout)
-	defer cancel()
-	go func() {
-		select {
-		case <-c.Halt.ReqStop.Chan:
-			cancel()
-		case <-pushing.Done():
+	// Whatever becomes of the push, the database leaves snapshot mode. A log
+	// that nobody is going to replay is removed.
+	ended := false
+	defer func() {
+		if !ended {
+			_ = src.End(context.Background(), RemoveLog)
 		}
 	}()
-	a.Sent, err = Push(pushing, src.Srv, src.Base, src.Names.Sync+src.ID, q.Sync, q.Addr, snap, q.Dir)
+	// Beside the store, so on its filesystem: the frozen files get second
+	// names here, and the log is moved here.
+	scratch := filepath.Clean(dir) + snapshotMark + rpc.NewCryRandSuffix()
+	if err = os.Mkdir(scratch, 0700); err != nil {
+		a.Err = err.Error()
+		return
+	}
+	defer os.RemoveAll(scratch)
+	view := filepath.Join(scratch, viewDir)
+	if a.Files, a.Bytes, err = viewOf(files, view); err == nil {
+		err = roomToEnd(dir, a.Bytes)
+	}
 	if err != nil {
-		a.Err = fmt.Sprintf("push of the snapshot: %v", err)
+		a.Err = fmt.Sprintf("no pre-copy of its store: %v", err)
+		return
+	}
+	frozen := a.Bytes
+	a.Sent, err = src.push(ctx, c, q, view, q.Dir, func() error { return roomToEnd(dir, frozen) })
+	if err != nil {
+		a.Err = fmt.Sprintf("push of its database's files: %v", err)
+		return
+	}
+	// Once the database has left snapshot mode it may write to those files
+	// again; the names for them go first.
+	os.RemoveAll(view)
+	logs := filepath.Join(scratch, logDir)
+	if err = os.Mkdir(logs, 0700); err == nil {
+		ended = true
+		err = src.End(ctx, func(log []string) (err error) {
+			a.Segments, a.LogBytes, err = moveLog(log, logs)
+			return err
+		})
+	}
+	if err != nil {
+		a.Err = fmt.Sprintf("its database did not leave snapshot mode: %v", err)
+		return
+	}
+	sent, err := src.push(ctx, c, q, logs, q.LogDir, nil)
+	a.Sent += sent
+	if err != nil {
+		a.Err = fmt.Sprintf("push of its log: %v", err)
 	}
 	return
+}
+
+// push sends the directory from into the directory to of the node that
+// asked. The push is for whoever is at the other end of the circuit c, and
+// ends with it. It also ends when room, if there is one, reports an error;
+// that is then the error.
+func (src Source) push(ctx context.Context, c *rpc.Circuit, q precopyAsk, from, to string, room func() error) (int64, error) {
+	pushing, cancel := context.WithTimeout(ctx, Timeout)
+	defer cancel()
+	short := make(chan error, 1)
+	go func() {
+		var look <-chan time.Time
+		if room != nil {
+			tick := time.NewTicker(roomEvery)
+			defer tick.Stop()
+			look = tick.C
+		}
+		for {
+			select {
+			case <-c.Halt.ReqStop.Chan:
+				cancel()
+				return
+			case <-pushing.Done():
+				return
+			case <-look:
+				if err := room(); err != nil {
+					short <- err
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	sent, err := Push(pushing, src.Srv, src.Base, src.Names.Sync+src.ID, q.Sync, q.Addr, from, to)
+	if err != nil {
+		select {
+		case err = <-short:
+		default:
+		}
+	}
+	return sent, err
 }
 
 // Giver is a member to ask for a pre-copy: its incarnation id and the URL
@@ -533,29 +691,24 @@ type Giver struct {
 
 // PrecopyConfig says when a node has pre-copied enough to join.
 type PrecopyConfig struct {
-	// Rounds bounds the number of pushes. The first sends the whole store,
-	// and each later one what changed during the one before, so that less
-	// is left for the view change. Each costs the giver a snapshot.
-	//
-	// Zero lets the first round decide. If the giver cloned its files, a
-	// snapshot costs it next to nothing, and there are up to three rounds.
-	// If it had to copy them, its database was closed for as long as the
-	// copy took, and one round is all: another would close it for as long
-	// again, to save the view change less than that.
+	// Rounds bounds the number of rounds; zero means three. The first sends
+	// the giver's whole store. A later one sends what differs from the
+	// round before, and takes that much less time, so that its giver logs
+	// less during it and less is left for the view change. Each has the
+	// giver read its whole store, and write it once more if it was written
+	// to meanwhile.
 	Rounds int
-	// Settle ends the pre-copy after a round that sent no more than this
-	// many bytes: the node is as close as another round would leave it.
-	// Zero means 16 MiB.
+	// Settle ends the pre-copy after a round during which the giver logged
+	// no more than this many bytes: what the node holds is then that close
+	// to what the giver holds, and another round would not bring it closer.
+	// A giver that is not written to settles in the first. Zero means
+	// 16 MiB.
 	Settle int64
 }
 
-// rounds is how many rounds to make in all, given the first.
-func (cfg PrecopyConfig) rounds(first PrecopyRound) int {
-	switch {
-	case cfg.Rounds > 0:
+func (cfg PrecopyConfig) rounds() int {
+	if cfg.Rounds > 0 {
 		return cfg.Rounds
-	case first.Snapshot.Cloned < first.Snapshot.Files:
-		return 1
 	}
 	return 3
 }
@@ -567,12 +720,18 @@ func (cfg PrecopyConfig) settle() int64 {
 	return cfg.Settle
 }
 
-// PrecopyRound describes one push.
+// PrecopyRound describes one round.
 type PrecopyRound struct {
-	From     string // the giver's incarnation id
-	Sent     int64  // bytes that crossed the network
-	Took     time.Duration
-	Snapshot SnapshotStats
+	From string // the giver's incarnation id
+	Sent int64  // bytes that crossed the network, for the files and the log
+	Took time.Duration
+	// Files and Bytes are the files the giver froze, and their size.
+	Files int
+	Bytes int64
+	// Segments and Log are the files of the log of what the giver wrote
+	// while it pushed, and their size.
+	Segments int
+	Log      int64
 }
 
 // PrecopyStats describes a pre-copy. Skipped says why none was made, if
@@ -598,17 +757,21 @@ type Taker struct {
 	ID    string // this node's incarnation id, while it pre-copies
 	Addr  string // the URL of Srv, for the giver to dial
 	Dir   string // the store directory to pre-copy beside
+	// Replay opens the database whose files are in dir, which are a copy of
+	// the files a member froze, replays that member's log on it, and closes
+	// it.
+	Replay func(dir string, log []string) error
 }
 
-// Precopy brings the pre-copy beside t.Dir up to the store directory of one
-// of givers, in rounds, until one settles (PrecopyConfig). It stays with the
-// giver that answered: two members hold the same records in files that
-// differ, so another member's directory is a poor continuation.
+// Precopy brings the pre-copy beside t.Dir up to the store of one of givers,
+// in rounds, until one settles (PrecopyConfig). It stays with the giver that
+// answered: two members hold the same records in files that differ, so
+// another member's directory is a poor continuation.
 //
 // A round that fails leaves the pre-copy of the round before. If no giver
 // completes a round, Precopy says so and what earlier rounds brought stays.
 func (t Taker) Precopy(ctx context.Context, givers []Giver, cfg PrecopyConfig) (stats PrecopyStats, err error) {
-	if t.Srv == nil || t.ID == "" || t.Addr == "" || t.Names.Sync == "" || t.Names.Precopy == "" || !filepath.IsAbs(t.Dir) {
+	if t.Srv == nil || t.ID == "" || t.Addr == "" || t.Names.Sync == "" || t.Names.Precopy == "" || t.Replay == nil || !filepath.IsAbs(t.Dir) {
 		return stats, errors.New("invalid pre-copy taker")
 	}
 	if len(givers) == 0 {
@@ -632,7 +795,7 @@ func (t Taker) Precopy(ctx context.Context, givers []Giver, cfg PrecopyConfig) (
 			}
 		}
 	}
-	for most := 1; len(stats.Rounds) < most; {
+	for len(stats.Rounds) < cfg.rounds() {
 		var round PrecopyRound
 		var failed []string
 		done := false
@@ -651,22 +814,26 @@ func (t Taker) Precopy(ctx context.Context, givers []Giver, cfg PrecopyConfig) (
 			return stats, fmt.Errorf("no member gave a pre-copy (%s)", strings.Join(failed, "; "))
 		}
 		stats.Rounds = append(stats.Rounds, round)
-		if round.Sent <= cfg.settle() {
+		if round.Log <= cfg.settle() {
 			break
 		}
-		most = cfg.rounds(stats.Rounds[0])
 	}
 	return stats, nil
 }
 
-// round has g push a snapshot of its store directory into a staging
-// directory that starts as the pre-copy of the round before (or, the first
-// time, as the store an earlier life of this node left, if any), and then
-// makes that the pre-copy.
+// maxSegments is more files of log than any giver has to push.
+const maxSegments = 1 << 20
+
+// round has g push its database's frozen files into a staging directory,
+// and then its log into another. The staging directory starts as the
+// pre-copy of the round before (or, the first time, as the store an earlier
+// life of this node left, if any), so that only what differs is sent. The
+// log is replayed on it, and it becomes the pre-copy.
 func (t Taker) round(ctx context.Context, gate *Gate, dir string, g Giver) (round PrecopyRound, err error) {
 	start := time.Now()
 	round.From = g.ID
 	staging := dir + stagingMark + rpc.NewCryRandSuffix()
+	logs := dir + stagingMark + rpc.NewCryRandSuffix()
 	if err = os.Mkdir(staging, 0700); err != nil {
 		return round, err
 	}
@@ -675,6 +842,10 @@ func (t Taker) round(ctx context.Context, gate *Gate, dir string, g Giver) (roun
 			Discard(staging)
 		}
 	}()
+	if err = os.Mkdir(logs, 0700); err != nil {
+		return round, err
+	}
+	defer Discard(logs)
 	basis := precopyBasis(dir)
 	if basis == "" && isDir(dir) {
 		basis = dir
@@ -685,13 +856,39 @@ func (t Taker) round(ctx context.Context, gate *Gate, dir string, g Giver) (roun
 		}
 	}
 	gate.Expect(t.Names.Sync + g.ID)
-	a, err := t.ask(ctx, g, precopyAsk{Dir: staging, Addr: t.Addr, Sync: t.Names.Sync + t.ID})
+	a, err := t.ask(ctx, g, precopyAsk{Dir: staging, LogDir: logs, Addr: t.Addr, Sync: t.Names.Sync + t.ID})
 	gate.Expect("")
-	round.Sent, round.Snapshot = a.Sent, a.Snapshot
+	round.Sent, round.Files, round.Bytes, round.Segments, round.Log = a.Sent, len(a.Files), a.Bytes, a.Segments, a.LogBytes
 	if err == nil && a.Err != "" {
 		err = errors.New(a.Err)
 	}
 	if err != nil {
+		return round, err
+	}
+	if a.Segments < 1 || a.Segments > maxSegments {
+		return round, fmt.Errorf("the giver reports a log of %d files", a.Segments)
+	}
+	log := make([]string, a.Segments)
+	for i := range log {
+		log[i] = filepath.Join(logs, logName(i))
+		if info, serr := os.Stat(log[i]); serr != nil || !info.Mode().IsRegular() {
+			return round, fmt.Errorf("file %d of %d of the giver's log did not arrive", i+1, a.Segments)
+		}
+	}
+	// What the database opens is the files the giver froze, no others, and
+	// under no second name.
+	if err = keepOnly(staging, a.Files); err != nil {
+		return round, err
+	}
+	if err = unshare(staging, basis); err != nil {
+		return round, err
+	}
+	if err = t.Replay(staging, log); err != nil {
+		return round, fmt.Errorf("replaying the giver's log: %w", err)
+	}
+	// And what is kept is the database's files, without what YogaDB noted
+	// beside them while it replayed.
+	if err = keepOnly(staging, a.Files); err != nil {
 		return round, err
 	}
 	if err = SetPrecopy(dir, staging, g.ID); err != nil {
@@ -702,7 +899,7 @@ func (t Taker) round(ctx context.Context, gate *Gate, dir string, g Giver) (roun
 }
 
 // ask sends q to g over a client of its own and waits for the answer, which
-// comes when the push is complete.
+// comes when both pushes are complete.
 func (t Taker) ask(ctx context.Context, g Giver, q precopyAsk) (a precopyAnswer, err error) {
 	endpoint, err := url.Parse(g.Addr)
 	if err != nil || endpoint.Host == "" {

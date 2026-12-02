@@ -48,11 +48,15 @@ type syncStats struct {
 // beginGive closes this replica's database for a push of its directory to
 // member from, if it holds exactly the image of view. It returns the
 // directory. endGive must follow.
+//
+// A replica whose database is in snapshot mode, for a pre-copy it is giving,
+// does not give its directory: closed in that mode, the directory is not the
+// database. The taker asks the next member.
 func (r *Replica) beginGive(from string, view tube.RMVersionTuple) (dir, addr string, ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopped || r.storeErr != nil || r.giving || r.taking != nil || r.data == nil || !r.data.View.VersionEqual(&view) ||
-		r.data.Members[from] == "" || r.touched || r.disk == nil || !r.disk.onDisk() {
+		r.data.Members[from] == "" || r.touched || r.disk == nil || !r.disk.onDisk() || r.disk.frozen {
 		return "", "", false
 	}
 	r.giving = true
@@ -75,10 +79,12 @@ func (r *Replica) endGive() {
 // takeDir replaces this replica's store by the directory of a member that
 // has installed the view target, and installs the view on it. It reports
 // whether the store was replaced. If no member could give its directory the
-// store is as it was, and the caller copies the image key by key.
+// store is as it was, and the caller copies the image key by key. That is
+// also so while this replica's database is in snapshot mode, for a pre-copy
+// it is giving: it is not closed in that mode.
 func (r *Replica) takeDir(ctx context.Context, target Roster, plan Plan, mine Report, from []string, net recovery) (bool, error) {
 	r.mu.Lock()
-	if r.stopped || r.storeErr != nil || r.giving || r.taking != nil || r.disk == nil || !r.disk.onDisk() ||
+	if r.stopped || r.storeErr != nil || r.giving || r.taking != nil || r.disk == nil || !r.disk.onDisk() || r.disk.frozen ||
 		r.observed == nil || !r.observed.View.VersionEqual(&target.View) ||
 		r.data != nil && r.data.View.VersionEqual(&target.View) {
 		r.mu.Unlock()

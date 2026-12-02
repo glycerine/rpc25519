@@ -34,9 +34,6 @@ type Service struct {
 	// gate admits jsync circuits from the one member this replica has asked
 	// for its store directory (dirsync.go).
 	gate storesync.Gate
-	// snapshotLimit is the longest this member closes its database to give a
-	// pre-copy (precopy.go); zero for no limit.
-	snapshotLimit time.Duration
 	// activation holds the outcome of the last view-change attempt.
 	activation atomic.Value // errorBox
 	outMu      sync.Mutex
@@ -70,17 +67,6 @@ type ConfigHermes struct {
 	// founder. It is meant for comparing throughput against memory-only
 	// systems.
 	RAM_only bool
-
-	// PrecopyPause is the longest this member keeps its database closed to
-	// make the snapshot that a node about to join pre-copies (precopy.go).
-	// The member answers nothing in that time, and every write in the
-	// tablespace waits for it. Where the filesystem can clone files (APFS,
-	// btrfs, XFS made with reflink=1) a snapshot takes milliseconds whatever
-	// the size of the store, and this never matters. Where it cannot, the
-	// files are copied, and a store too large to copy in this time is not
-	// given: the node that asked joins without a pre-copy. Zero means
-	// storesync.DefaultSnapshotLimit; negative means no limit.
-	PrecopyPause time.Duration
 }
 
 // Attach binds a Hermes replica to a started RMember. The replica is
@@ -123,12 +109,7 @@ func Attach(ctx context.Context, m *tube.RMember, cfg ConfigHermes) (*Service, e
 			return nil, err
 		}
 	}
-	s := &Service{replica: r, member: m, period: cfg.Retry, snapshotLimit: cfg.PrecopyPause}
-	if cfg.PrecopyPause == 0 {
-		s.snapshotLimit = storesync.DefaultSnapshotLimit
-	} else if cfg.PrecopyPause < 0 {
-		s.snapshotLimit = 0
-	}
+	s := &Service{replica: r, member: m, period: cfg.Retry}
 	tr, err := startCircuitPeer(s)
 	if err == nil && r.disk != nil && r.disk.onDisk() {
 		// The taking side of directory sync. The gate admits only the

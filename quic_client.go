@@ -122,9 +122,13 @@ func (c *Client) runQUIC(localHostPort, quicServerAddr string, tlsConfig *tls.Co
 	}
 	// assigning QuicConn before signaling on c.connected, else tests will race and panic
 	// not having a connection
+	// Under c.mut: Close reads these, and it can run while this client is
+	// still connecting (StartWithCtx calls it when its context is cancelled).
+	c.mut.Lock()
 	c.quicConn = conn
 	c.isQUIC = true
 	c.quicConfig = quicConfig
+	c.mut.Unlock()
 
 	defer func() {
 		conn.CloseWithError(0, "") // in runQUIC() here. fired when read loop returns.

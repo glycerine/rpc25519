@@ -183,8 +183,8 @@ func Push(ctx context.Context, srv *rpc.Server, baseServerName, localService, re
 //
 // Staging does not copy the store. Each file gets a second name in the
 // staging directory: a hard link, or a copy-on-write clone on macOS, where
-// hard links are slow. A YogaDB store is a flat directory of seven files
-// whatever its size, so that is seven of them per take.
+// hard links are slow. A YogaDB store is a directory of a few files whatever
+// its size, so that is a few of them per take.
 
 const stagingMark, previousMark = ".sync-", ".prev-"
 
@@ -248,10 +248,10 @@ func Discard(staging string) {
 }
 
 // Clean runs before a store at dir is opened. It removes what an earlier
-// process left beside it: staging directories, snapshots made for pre-copies
-// that it was giving, and, if that process stopped in the middle of Commit,
-// it puts the previous store back. A pre-copy is left: the node made it to
-// join with.
+// process left beside it: staging directories, the scratch directory of a
+// pre-copy that it was giving, and, if that process stopped in the middle of
+// Commit, it puts the previous store back. A pre-copy is left: the node made
+// it to join with.
 func Clean(dir string) error {
 	dir = filepath.Clean(dir)
 	siblings, err := filepath.Glob(dir + ".*")

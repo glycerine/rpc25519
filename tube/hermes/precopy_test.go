@@ -1,8 +1,10 @@
 package hermes
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,12 +17,14 @@ import (
 
 	"github.com/glycerine/rpc25519/tube"
 	"github.com/glycerine/rpc25519/tube/storesync"
+	"github.com/glycerine/yogadb"
 )
 
-// Pre-copy, the giver's side: Replica.snapshot. These tests need no network.
-// The protocol between two nodes is tested in ../storesync, and a node that
-// pre-copies and then joins a running tablespace in precopy_synctest_test.go
-// and precopy_tcp_test.go.
+// Pre-copy, the giver's side: Replica.beginSnapshot and Replica.endSnapshot,
+// and the node's replay of the log. These tests need no network. The
+// protocol between two nodes is tested in ../storesync, and a node that
+// pre-copies and then joins a running tablespace in
+// precopy_synctest_test.go and precopy_jsync_test.go.
 
 // servingAlone is a replica on a store at dir that has installed a view of
 // itself and holds a grant for it: a member that serves.
@@ -37,23 +41,30 @@ func servingAlone(t *testing.T, dir, id string, now *time.Time) *Replica {
 	return r
 }
 
-// readSnapshot opens a snapshot directory as the Hermes store it is, under
-// another incarnation, checks YogaDB's own invariants on it, and returns the
-// states it holds. Opening reads every key's two rows and fails if they
-// disagree, which is what half of an update would look like.
-func readSnapshot(t *testing.T, snap string) map[string]*KeyState {
+// readStore opens a directory as the Hermes store it is, under another
+// incarnation, checks YogaDB's own invariants on it, and returns the states
+// it holds. Opening reads every key's two rows and fails if they disagree,
+// which is what half of an update would look like.
+func readStore(t *testing.T, dir string) map[string]*KeyState {
 	t.Helper()
 	now := time.Unix(100, 0)
-	reader, err := NewReplica("reader-"+filepath.Base(snap), 0, func() time.Time { return now })
+	// A store has the lock file that says it is one. A copy of a
+	// database's files alone does not.
+	if f, err := os.OpenFile(filepath.Join(dir, "hermes.lock"), os.O_CREATE|os.O_WRONLY, 0600); err != nil {
+		t.Fatal(err)
+	} else {
+		f.Close()
+	}
+	reader, err := NewReplica("reader-"+filepath.Base(dir), 0, func() time.Time { return now })
 	if err == nil {
-		err = reader.openStore(snap, "cluster", "table", false)
+		err = reader.openStore(dir, "cluster", "table", false)
 	}
 	if err != nil {
-		t.Fatalf("the snapshot does not open as a Hermes store: %v", err)
+		t.Fatalf("the directory does not open as a Hermes store: %v", err)
 	}
 	defer reader.stop()
 	if bad := reader.disk.db.CheckIntegrity(); len(bad) != 0 {
-		t.Fatalf("the snapshot fails YogaDB's integrity check: %v", bad)
+		t.Fatalf("the database fails YogaDB's integrity check: %v", bad)
 	}
 	return accepted(reader)
 }
@@ -76,11 +87,74 @@ func sameStates(got, want map[string]*KeyState) error {
 	return nil
 }
 
-// A snapshot of a serving member's store is a complete database of one
-// moment. The member closes its database for it and opens it again: what it
-// had accepted is all in the snapshot, nothing it accepts afterwards is, and
-// it serves on as if nothing had happened.
-func TestSnapshotIsACompleteDatabaseOfOneMoment(t *testing.T) {
+// copyFiles copies files, wherever they are, into a new directory, as a push
+// does, and returns it.
+func copyFiles(t *testing.T, files []string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "copy")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, filepath.Base(f)), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// keepIn is the keep of an endSnapshot that moves the log into dir, in
+// order, as a giver does. got receives the new paths.
+func keepIn(dir string, got *[]string) func(log []string) error {
+	return func(log []string) error {
+		for i, p := range log {
+			to := filepath.Join(dir, fmt.Sprintf("%04d.log", i))
+			if err := os.Rename(p, to); err != nil {
+				return err
+			}
+			*got = append(*got, to)
+		}
+		return nil
+	}
+}
+
+// snapshotLeft lists what YogaDB keeps in a store directory for a snapshot:
+// what it logs in the mode, and the log it hands over at the end of it.
+func snapshotLeft(dir string) (left []string) {
+	for _, pattern := range []string{"YOGA-SNAPSHOT-WAL-*", ".yoga-snapshot-*"} {
+		found, _ := filepath.Glob(filepath.Join(dir, pattern))
+		left = append(left, found...)
+	}
+	return left
+}
+
+// everInSnapshot reports whether the database in dir has been in snapshot
+// mode: YogaDB keeps a record of the mode beside the database's files from
+// the first time on.
+func everInSnapshot(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, "FLEXDB.SNAPSHOT.STATE"))
+	return err == nil
+}
+
+// inNoSnapshot reports an error unless the database is in ordinary mode.
+func inNoSnapshot(db *yogadb.FlexDB) error {
+	_, err := db.EndSnapshot()
+	if errors.Is(err, yogadb.ErrNoSnapshot) || errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return fmt.Errorf("EndSnapshot says %v; want that the database is in no snapshot", err)
+}
+
+// A serving member's database in snapshot mode: its files are one moment of
+// it, the moment it entered the mode, and stay that while the member reads
+// and writes as before. Leaving the mode gives a log, and the files with the
+// log replayed on them are the database as it was when it left. The member
+// never stops serving, and its own store ends up holding everything.
+func TestSnapshotModeGivesOneMomentAndALogOfTheRest(t *testing.T) {
 	now := time.Unix(100, 0)
 	dir := filepath.Join(t.TempDir(), "db")
 	r := servingAlone(t, dir, "giver", &now)
@@ -99,56 +173,125 @@ func TestSnapshotIsACompleteDatabaseOfOneMoment(t *testing.T) {
 	diskOp(t, r, Request{Key: "small-07", ID: id, Kind: Put}) // deleted
 	id++
 	diskOp(t, r, Request{Key: "counter", ID: id, Kind: FetchAdd, Write: &Value{Value: []byte{9}}})
-	at := accepted(r)
+	atBegin := accepted(r)
 
-	snap, stats, err := r.snapshot(0)
+	store, files, err := r.beginSnapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer storesync.Discard(snap)
-	if stats.Files == 0 || stats.Bytes < 8*64<<10 || stats.Paused <= 0 {
-		t.Fatalf("snapshot stats %+v for a store of more than half a megabyte", stats)
+	if store != dir || len(files) == 0 {
+		t.Fatalf("snapshot of %q: %d files", store, len(files))
 	}
-	r.mu.Lock()
-	recorded, open, failed := r.lastSnapshot, r.disk.db != nil, r.storeErr
-	r.mu.Unlock()
-	if recorded != stats || !open || failed != nil {
-		t.Fatalf("after a snapshot: recorded %+v, database open %t, store error %v", recorded, open, failed)
+	for _, f := range files {
+		if !filepath.IsAbs(f) || filepath.Dir(f) != dir {
+			t.Fatalf("frozen file %q is not a file of the store at %q", f, dir)
+		}
 	}
-	t.Logf("snapshot of %d files, %d bytes (%d cloned): the database was closed for %v", stats.Files, stats.Bytes, stats.Cloned, stats.Paused)
+	first := copyFiles(t, files)
 
-	// The member serves on, on a database it has opened again.
-	put("small-00", "rewritten after the snapshot")
+	// The member serves on, on a database that is in snapshot mode.
+	put("small-00", "rewritten in snapshot mode")
 	put("large-3", strings.Repeat("z", 64<<10))
-	put("after", "the snapshot")
+	put("during", "the snapshot")
 	id++
-	diskOp(t, r, Request{Key: "small-11", ID: id, Kind: Put}) // deleted after
+	diskOp(t, r, Request{Key: "small-11", ID: id, Kind: Put}) // deleted in it
 	id++
 	if got := diskOp(t, r, Request{Key: "large-5", ID: id}); got.Before == nil || len(got.Before.Value) != 64<<10 {
-		t.Fatal("a value written before the snapshot cannot be read after it")
+		t.Fatal("a value written before the snapshot cannot be read in it")
 	}
 	id++
-	if got := diskOp(t, r, Request{Key: "after", ID: id}); got.Before == nil || string(got.Before.Value) != "the snapshot" {
-		t.Fatal("a value written after the snapshot cannot be read")
+	if got := diskOp(t, r, Request{Key: "during", ID: id}); got.Before == nil || string(got.Before.Value) != "the snapshot" {
+		t.Fatal("a value written in snapshot mode cannot be read")
+	}
+	id++
+	if got := diskOp(t, r, Request{Key: "small-11", ID: id}); got.Before != nil {
+		t.Fatal("a key deleted in snapshot mode can still be read")
+	}
+	atEnd := accepted(r)
+
+	// Its files have stood still through all of that.
+	second := copyFiles(t, files)
+	for _, f := range files {
+		name := filepath.Base(f)
+		a, _ := os.ReadFile(filepath.Join(first, name))
+		b, _ := os.ReadFile(filepath.Join(second, name))
+		if string(a) != string(b) {
+			t.Fatalf("%s changed while the database was in snapshot mode (%d bytes, then %d)", name, len(a), len(b))
+		}
 	}
 
-	// The snapshot is the store as it was, whatever the member did since.
-	if err := sameStates(readSnapshot(t, snap), at); err != nil {
-		t.Fatalf("the snapshot is not the store at the moment it was made: %v", err)
+	logs := t.TempDir()
+	var log []string
+	if err := r.endSnapshot(keepIn(logs, &log)); err != nil {
+		t.Fatal(err)
 	}
-	// And the store is what the member has accepted: a restart finds it.
+	if len(log) == 0 {
+		t.Fatal("leaving snapshot mode gave no log")
+	}
+	r.mu.Lock()
+	frozen, open, failed := r.disk.frozen, r.disk.db != nil, r.storeErr
+	r.mu.Unlock()
+	if frozen || !open || failed != nil {
+		t.Fatalf("after the snapshot: in snapshot mode %t, database open %t, store error %v", frozen, open, failed)
+	}
+	if left := append(snapshotLeft(dir), beside(dir)...); len(left) != 0 {
+		t.Fatalf("left of the snapshot in or beside the store: %v", left)
+	}
+
+	// And on, in ordinary mode again.
+	put("after", "the snapshot")
+	put("small-01", "rewritten after the snapshot")
+	id++
+	if got := diskOp(t, r, Request{Key: "during", ID: id}); got.Before == nil || string(got.Before.Value) != "the snapshot" {
+		t.Fatal("a value written in snapshot mode cannot be read after it")
+	}
+
+	// The files alone are the store as it was when it entered the mode.
+	if err := sameStates(readStore(t, first), atBegin); err != nil {
+		t.Fatalf("the frozen files are not the store at the moment it entered snapshot mode: %v", err)
+	}
+	// With the log replayed, they are the store as it was when it left.
+	if err := replayLog(second, log); err != nil {
+		t.Fatalf("replaying the log on a copy of the frozen files: %v", err)
+	}
+	if err := sameStates(readStore(t, second), atEnd); err != nil {
+		t.Fatalf("the frozen files with the log replayed are not the store at the moment it left snapshot mode: %v", err)
+	}
+	// A log is for the files it was made from, as they were pushed.
+	if err := replayLog(readStoreCopy(t, first), log); err == nil {
+		t.Fatal("a log was replayed on a database that had been opened and written to since it was copied")
+	}
+	// And the member's own store is what it has accepted: a restart finds it.
 	want := accepted(r)
 	r.stop()
-	if err := sameStates(readSnapshot(t, dir), want); err != nil {
+	if err := sameStates(readStore(t, dir), want); err != nil {
 		t.Fatalf("the store after a snapshot: %v", err)
 	}
 }
 
-// Snapshots are taken while the member takes writes. Each must be a
-// database that opens, in which every key holds a value its writer wrote,
-// none older than what had been acknowledged when the snapshot began. And no
-// write may find the database closed: that would stop the member for good.
-func TestSnapshotsWhileTheMemberTakesWrites(t *testing.T) {
+// readStoreCopy returns dir, which readStore has opened as a store and so
+// written to.
+func readStoreCopy(t *testing.T, dir string) string {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(dir, "hermes.lock")); err != nil {
+		t.Fatalf("%s was not opened as a store: %v", dir, err)
+	}
+	return dir
+}
+
+// beside lists what lies beside the store at dir.
+func beside(dir string) []string {
+	left, _ := filepath.Glob(dir + ".*")
+	return left
+}
+
+// Pre-copies are given while the member takes writes. Each time, the frozen
+// files with the log replayed must be a database that opens, in which every
+// key holds a value its writer wrote: none older than what had been
+// acknowledged when the member left snapshot mode. The frozen files alone
+// hold nothing older than what had been acknowledged when it entered. And no
+// write fails or finds the database closed.
+func TestPrecopiesWhileTheMemberTakesWrites(t *testing.T) {
 	now := time.Unix(100, 0)
 	dir := filepath.Join(t.TempDir(), "db")
 	r := servingAlone(t, dir, "giver", &now)
@@ -198,32 +341,65 @@ func TestSnapshotsWhileTheMemberTakesWrites(t *testing.T) {
 		}
 		return n
 	}
+	load := func() (n [writers]int64) {
+		for w := range writers {
+			n[w] = acked[w].Load()
+		}
+		return n
+	}
 	var last [writers]int64
-	var pauses []time.Duration
+	inMode := int64(0)
 	for round := range 6 {
-		var before [writers]int64
-		for w := range writers {
-			before[w] = acked[w].Load()
-		}
-		snap, stats, err := r.snapshot(0)
+		beforeBegin := load()
+		_, files, err := r.beginSnapshot()
 		if err != nil {
-			t.Fatalf("snapshot %d: %v", round, err)
+			t.Fatalf("round %d: %v", round, err)
 		}
-		pauses = append(pauses, stats.Paused)
-		var after [writers]int64
-		for w := range writers {
-			after[w] = acked[w].Load()
+		afterBegin := load()
+		frozen := copyFiles(t, files)
+		// The push takes a while: every writer gets two more writes
+		// acknowledged by a database that is in snapshot mode.
+		for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+			now, behind := load(), false
+			for w := range writers {
+				behind = behind || now[w] < afterBegin[w]+2
+			}
+			if !behind {
+				break
+			}
+			select {
+			case err := <-fail:
+				t.Fatalf("round %d: a write failed while the database was in snapshot mode: %v", round, err)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: the writers stopped while the database was in snapshot mode: %v acknowledged, %v when it entered", round, now, afterBegin)
+			}
 		}
-		states := readSnapshot(t, snap)
-		storesync.Discard(snap)
+		pushed := copyFiles(t, files)
+		beforeEnd := load()
+		var log []string
+		if err := r.endSnapshot(keepIn(t.TempDir(), &log)); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		afterEnd := load()
+		if err := replayLog(pushed, log); err != nil {
+			t.Fatalf("round %d: replaying the log: %v", round, err)
+		}
+		image, caught := readStore(t, frozen), readStore(t, pushed)
 		for w := range writers {
-			n := counter(states, w)
 			// One write may be accepted and not yet acknowledged.
-			if n < before[w] || n > after[w]+1 || n < last[w] {
-				t.Fatalf("snapshot %d holds write %d of writer %d; %d were acknowledged before it began, %d after it returned, and the snapshot before held %d",
-					round, n, w, before[w], after[w], last[w])
+			if n := counter(image, w); n < beforeBegin[w] || n > afterBegin[w]+1 {
+				t.Fatalf("round %d: the frozen files hold write %d of writer %d; %d were acknowledged before the member entered snapshot mode and %d after",
+					round, n, w, beforeBegin[w], afterBegin[w])
+			}
+			n := counter(caught, w)
+			if n < beforeEnd[w] || n > afterEnd[w]+1 || n < last[w] {
+				t.Fatalf("round %d: with the log replayed the files hold write %d of writer %d; %d were acknowledged before the member left snapshot mode, %d after, and the round before held %d",
+					round, n, w, beforeEnd[w], afterEnd[w], last[w])
 			}
 			last[w] = n
+			inMode += beforeEnd[w] - afterBegin[w]
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -231,7 +407,7 @@ func TestSnapshotsWhileTheMemberTakesWrites(t *testing.T) {
 	wg.Wait()
 	select {
 	case err := <-fail:
-		t.Fatalf("a write failed while snapshots were taken: %v", err)
+		t.Fatalf("a write failed while pre-copies were given: %v", err)
 	default:
 	}
 	r.mu.Lock()
@@ -240,33 +416,34 @@ func TestSnapshotsWhileTheMemberTakesWrites(t *testing.T) {
 	if failed != nil {
 		t.Fatalf("the store failed: %v", failed)
 	}
-	if left, _ := filepath.Glob(dir + ".*"); len(left) != 0 {
-		t.Fatalf("left beside the store: %v", left)
+	if left := append(snapshotLeft(dir), beside(dir)...); len(left) != 0 {
+		t.Fatalf("left in or beside the store: %v", left)
 	}
 	total := int64(0)
 	for w := range writers {
 		total += acked[w].Load()
 	}
-	if total < writers {
-		t.Fatalf("only %d writes were acknowledged while six snapshots were taken", total)
+	if inMode < 6*writers*2 {
+		t.Fatalf("%d writes were acknowledged while the database was in snapshot mode; want two of each writer in each round", inMode)
 	}
-	t.Logf("%d writes acknowledged across six snapshots; the database was closed for %v", total, pauses)
+	t.Logf("%d writes acknowledged across six pre-copies, %d of them while the database was in snapshot mode", total, inMode)
 }
 
-// A replica gives a snapshot only if it has a store directory, has installed
-// a view, and is not in the middle of giving or taking a directory for a
-// view change. A refusal leaves the store open and nothing beside it.
-func TestSnapshotRefused(t *testing.T) {
+// A replica puts its database into snapshot mode only if it has a store
+// directory, has installed a view, is not in the middle of giving or taking
+// a directory for a view change, and is not in the mode already. A refusal
+// leaves the store open, in ordinary mode, and nothing beside it.
+func TestSnapshotModeRefused(t *testing.T) {
 	now := time.Unix(100, 0)
 	refused := func(t *testing.T, r *Replica, dir string) {
 		t.Helper()
-		snap, _, err := r.snapshot(0)
-		if !errors.Is(err, ErrUnavailable) || snap != "" {
-			t.Fatalf("snapshot gave %q, %v; want a refusal", snap, err)
+		store, files, err := r.beginSnapshot()
+		if !errors.Is(err, ErrUnavailable) || store != "" || files != nil {
+			t.Fatalf("beginSnapshot gave %q, %d files, %v; want a refusal", store, len(files), err)
 		}
 		if dir != "" {
-			if left, _ := filepath.Glob(dir + ".*"); len(left) != 0 {
-				t.Fatalf("a refused snapshot left %v", left)
+			if left := append(snapshotLeft(dir), beside(dir)...); len(left) != 0 {
+				t.Fatalf("a refusal left %v", left)
 			}
 		}
 	}
@@ -295,11 +472,14 @@ func TestSnapshotRefused(t *testing.T) {
 			r.mu.Unlock()
 			refused(t, r, dir)
 			r.mu.Lock()
-			open := r.disk.db != nil
+			db, frozen := r.disk.db, r.disk.frozen
 			r.giving, r.taking = false, nil
 			r.mu.Unlock()
-			if !open {
-				t.Fatal("a refused snapshot closed the database")
+			if db == nil || frozen {
+				t.Fatalf("after a refusal: database open %t, in snapshot mode %t", db != nil, frozen)
+			}
+			if err := inNoSnapshot(db); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -307,8 +487,188 @@ func TestSnapshotRefused(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "db")
 		r := servingAlone(t, dir, "member", &now)
 		r.stop()
-		refused(t, r, dir)
+		refused(t, r, "")
+		if err := r.endSnapshot(storesync.RemoveLog); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("endSnapshot on a stopped replica: %v", err)
+		}
 	})
+	t.Run("in snapshot mode already", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "db")
+		r := servingAlone(t, dir, "member", &now)
+		if _, _, err := r.beginSnapshot(); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := r.beginSnapshot(); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("a second beginSnapshot: %v", err)
+		}
+		if !r.inSnapshot() {
+			t.Fatal("the refusal took the database out of snapshot mode")
+		}
+		if err := r.endSnapshot(storesync.RemoveLog); err != nil {
+			t.Fatal(err)
+		}
+		// Out of the mode there is nothing to end.
+		if err := r.endSnapshot(storesync.RemoveLog); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("endSnapshot outside snapshot mode: %v", err)
+		}
+		if left := append(snapshotLeft(dir), beside(dir)...); len(left) != 0 {
+			t.Fatalf("left in or beside the store: %v", left)
+		}
+	})
+}
+
+// While its database is in snapshot mode a member does not close it: closed
+// in that mode, the directory holds an earlier moment and a log, not the
+// database. So it does not give its directory to a member at a view change,
+// and does not have its own replaced. It does both before and after.
+func TestMemberInSnapshotModeKeepsItsDatabaseOpen(t *testing.T) {
+	now := time.Unix(100, 0)
+	dir := filepath.Join(t.TempDir(), "db")
+	r := servingAlone(t, dir, "member", &now)
+	r.mu.Lock()
+	view := r.data.View
+	r.mu.Unlock()
+	gives := func() bool {
+		_, _, ok := r.beginGive("member", view)
+		if ok {
+			r.endGive()
+		}
+		return ok
+	}
+	// A newer view, in which this member would be given another's directory.
+	next := Roster{View: tube.RMVersionTuple{CzarLeaseEpoch: 1, WithinCzarVersion: 2, CzarLeaseUntilTm: now.Add(time.Hour)},
+		Members: map[string]string{"member": "member", "other": "other"}, Routes: map[string]string{"other": "tcp://other"},
+		Tenure: map[string]Tenure{"member": {Epoch: 1, Founder: true}, "other": {Epoch: 1}}}
+	asked := 0
+	net := recovery{expect: func(string) {}, sync: func(context.Context, string, string, tube.RMVersionTuple, string) (int64, error) {
+		asked++
+		return 0, errors.New("the other member has nothing to give")
+	}}
+	takes := func() (askedNow bool) {
+		before := asked
+		replaced, err := r.takeDir(t.Context(), next, Plan{}, Report{}, []string{"other"}, net)
+		if replaced || err != nil {
+			t.Fatalf("takeDir: replaced %t, %v", replaced, err)
+		}
+		return asked > before
+	}
+
+	if !gives() {
+		t.Fatal("a member in ordinary mode that holds the view's image did not give its directory")
+	}
+	if _, _, err := r.beginSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	handle := r.disk.db
+	r.mu.Unlock()
+	if gives() {
+		t.Fatal("a member gave its directory while its database was in snapshot mode")
+	}
+	r.Observe(next)
+	if takes() {
+		t.Fatal("a member closed its database, to have its directory replaced, while it was in snapshot mode")
+	}
+	r.mu.Lock()
+	same, giving, taking := r.disk.db == handle, r.giving, r.taking
+	r.mu.Unlock()
+	if !same || giving || taking != nil {
+		t.Fatalf("the database handle changed in snapshot mode: same %t, giving %t, taking %v", same, giving, taking != nil)
+	}
+	if err := r.endSnapshot(storesync.RemoveLog); err != nil {
+		t.Fatal(err)
+	}
+	if !takes() {
+		t.Fatal("a member in ordinary mode did not ask for a directory it needs")
+	}
+	r.mu.Lock()
+	open, failed := r.disk.db != nil, r.storeErr
+	r.mu.Unlock()
+	if !open || failed != nil {
+		t.Fatalf("after a take that no member served: database open %t, store error %v", open, failed)
+	}
+}
+
+// A member that stops while its database is in snapshot mode leaves it
+// there: the mode survives the process. The next process to open the store
+// takes it out of the mode before it does anything else, and finds
+// everything that was written in it. Nobody will replay that log, and it is
+// removed.
+func TestStoreLeftInSnapshotModeIsTakenOutOfItWhenOpened(t *testing.T) {
+	now := time.Unix(100, 0)
+	dir := filepath.Join(t.TempDir(), "db")
+	r := servingAlone(t, dir, "giver", &now)
+	for i := range 20 {
+		diskOp(t, r, Request{Key: fmt.Sprintf("before-%02d", i), ID: uint64(i + 1), Kind: Put, Write: Bytes(strings.Repeat("b", 1000+i))})
+	}
+	if _, _, err := r.beginSnapshot(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		diskOp(t, r, Request{Key: fmt.Sprintf("during-%02d", i), ID: uint64(100 + i), Kind: Put, Write: Bytes(strings.Repeat("d", 1000+i))})
+	}
+	diskOp(t, r, Request{Key: "before-03", ID: 200, Kind: Put}) // deleted in snapshot mode
+	want := accepted(r)
+	r.stop()
+	if left := snapshotLeft(dir); len(left) == 0 {
+		t.Fatal("a database closed in snapshot mode kept no log: the mode did not survive, and the test tests nothing")
+	}
+
+	next := diskReplica(t, dir, "next-incarnation", &now)
+	next.mu.Lock()
+	db, frozen := next.disk.db, next.disk.frozen
+	next.mu.Unlock()
+	if frozen {
+		t.Fatal("a store that was just opened says it is giving a pre-copy")
+	}
+	if err := inNoSnapshot(db); err != nil {
+		t.Fatalf("the reopened store: %v", err)
+	}
+	if left := append(snapshotLeft(dir), beside(dir)...); len(left) != 0 {
+		t.Fatalf("left in or beside the reopened store: %v", left)
+	}
+	if err := sameStates(accepted(next), want); err != nil {
+		t.Fatalf("the reopened store does not hold what was accepted in snapshot mode: %v", err)
+	}
+	// And once more, as the same store opened a third time.
+	next.stop()
+	if err := sameStates(readStore(t, dir), want); err != nil {
+		t.Fatalf("the store opened again: %v", err)
+	}
+}
+
+// A member gives one pre-copy at a time. If it could not take its database
+// out of snapshot mode at the end of one, the next one that is asked of it
+// does that first, and then begins its own.
+func TestSnapshotLeftByARoundIsEndedByTheNext(t *testing.T) {
+	now := time.Unix(100, 0)
+	dir := filepath.Join(t.TempDir(), "db")
+	r := servingAlone(t, dir, "giver", &now)
+	s := &Service{replica: r}
+	diskOp(t, r, Request{Key: "a", ID: 1, Kind: Put, Write: Bytes("before")})
+	if _, _, err := s.beginPrecopy(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	diskOp(t, r, Request{Key: "a", ID: 2, Kind: Put, Write: Bytes("in the first snapshot")})
+	// The round ends without having ended its snapshot.
+	_, files, err := s.beginPrecopy(t.Context())
+	if err != nil {
+		t.Fatalf("the round after one that left its snapshot: %v", err)
+	}
+	// What the second snapshot froze holds what was written in the first.
+	if got := readStore(t, copyFiles(t, files))["a"]; got == nil || string(got.Value.Value) != "in the first snapshot" {
+		t.Fatalf("the files of the second snapshot hold %+v for a key written in the first", got)
+	}
+	var log []string
+	if err := s.endPrecopy(t.Context(), keepIn(t.TempDir(), &log)); err != nil || len(log) == 0 {
+		t.Fatalf("ending the second snapshot: %d files of log, %v", len(log), err)
+	}
+	if r.inSnapshot() {
+		t.Fatal("the database is still in snapshot mode")
+	}
+	if left := append(snapshotLeft(dir), beside(dir)...); len(left) != 0 {
+		t.Fatalf("left in or beside the store: %v", left)
+	}
 }
 
 // The member whose directory was pre-copied is asked first for the store:
@@ -319,14 +679,17 @@ func TestPrecopyGiverIsAskedFirst(t *testing.T) {
 	if got := precopiedFirst(dir, ids); !slices.Equal(got, ids) {
 		t.Fatalf("without a pre-copy the order changed: %v", got)
 	}
-	// Make a pre-copy the way a round leaves one.
+	// Make pre-copies the way a round leaves them: a member's frozen files.
 	now := time.Unix(100, 0)
 	r := servingAlone(t, dir, "c", &now)
-	snap, _, err := r.snapshot(0)
+	_, files, err := r.beginSnapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer storesync.Discard(snap)
+	from := copyFiles(t, files)
+	if err := r.endSnapshot(storesync.RemoveLog); err != nil {
+		t.Fatal(err)
+	}
 	for giver, want := range map[string][]string{
 		"c":    {"c", "a", "b", "d"},
 		"a":    {"a", "b", "c", "d"},
@@ -334,7 +697,7 @@ func TestPrecopyGiverIsAskedFirst(t *testing.T) {
 		"gone": {"a", "b", "c", "d"},
 	} {
 		joiner := filepath.Join(t.TempDir(), "joiner")
-		plantPrecopy(t, joiner, snap, giver)
+		plantPrecopy(t, joiner, from, giver)
 		if got := precopiedFirst(joiner, slices.Clone(ids)); !slices.Equal(got, want) {
 			t.Fatalf("pre-copy from %s: order %v, want %v", giver, got, want)
 		}
@@ -358,54 +721,4 @@ func plantPrecopy(t *testing.T, dir, from, giver string) {
 	if err := storesync.SetPrecopy(dir, copied, giver); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// A replica does not close its database for a snapshot that it would have
-// to give up: where the files have to be copied and that would take longer
-// than it allows, it refuses with its database open. Where the filesystem
-// clones, the limit does not come into it.
-func TestSnapshotRefusedWhereItWouldTakeTooLong(t *testing.T) {
-	now := time.Unix(100, 0)
-	dir := filepath.Join(t.TempDir(), "db")
-	r := servingAlone(t, dir, "giver", &now)
-	for i := range 8 {
-		diskOp(t, r, Request{Key: fmt.Sprintf("large-%d", i), ID: uint64(i + 1), Kind: Put, Write: Bytes(strings.Repeat("v", 64<<10))})
-	}
-	_, pre, err := storesync.EstimateSnapshot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closedAt := 0
-	r.mu.Lock()
-	r.whileClosed = func() { closedAt++ }
-	r.mu.Unlock()
-	snap, _, err := r.snapshot(time.Nanosecond)
-	if pre.Cloned == pre.Files {
-		if err != nil {
-			t.Fatalf("this filesystem clones, and a snapshot under a limit failed: %v", err)
-		}
-		storesync.Discard(snap)
-		return
-	}
-	if !errors.Is(err, storesync.ErrSnapshotSlow) || snap != "" {
-		t.Fatalf("a snapshot that must copy %d bytes within a nanosecond gave %q, %v", pre.Bytes, snap, err)
-	}
-	if closedAt != 0 {
-		t.Fatal("the database was closed for a snapshot that was refused")
-	}
-	r.mu.Lock()
-	open, failed, recorded := r.disk.db != nil, r.storeErr, r.lastSnapshot.Files
-	r.mu.Unlock()
-	if !open || failed != nil || recorded != 0 {
-		t.Fatalf("after a refusal: database open %t, store error %v, %d files recorded as given", open, failed, recorded)
-	}
-	if left, _ := filepath.Glob(dir + ".*"); len(left) != 0 {
-		t.Fatalf("a refused snapshot left %v", left)
-	}
-	// With time enough, the same replica gives it.
-	snap, stats, err := r.snapshot(time.Minute)
-	if err != nil || closedAt != 1 || stats.Files == 0 {
-		t.Fatalf("a snapshot with a minute to finish: %+v, %v", stats, err)
-	}
-	storesync.Discard(snap)
 }

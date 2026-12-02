@@ -13,21 +13,24 @@ import (
 	"github.com/glycerine/rpc25519/tube/storesync"
 )
 
-// BenchmarkSnapshotPause measures what a pre-copy costs the member that
-// gives it: how long its database is closed for one snapshot, by the size of
-// the store, and where that time goes. The data plane waits for that long.
+// BenchmarkSnapshotMode measures what a pre-copy costs the member that
+// gives it, by the size of its store. Its database is never closed for one.
 //
-// Where the filesystem can clone a file, the snapshot takes the same time
-// whatever the size and the pause is the closing and the reopening of the
-// database. Where it cannot, the files are copied and the pause grows with
-// the store. The cloned metric says which this was: 1 if every file was
-// cloned, 0 if every file was copied.
+// begin-ms is how long entering snapshot mode takes. The member's writers
+// wait for that long: YogaDB writes out what the database still has in
+// memory. end-ms is how long leaving it takes, after one megabyte has been
+// written in the mode. The member serves throughout that; YogaDB writes the
+// database's files a second time, with what it logged folded in, so the time
+// grows with the store. end-idle-ms is the same when nothing was written in
+// the mode, and nothing has to be folded in. A push lies between entering
+// and leaving, for as long as it takes, and costs the member the reading of
+// its files.
 //
-//	go test -run '^$' -bench SnapshotPause -benchtime 3x .
+//	go test -run '^$' -bench SnapshotMode -benchtime 3x .
 //
 // It measures the volume that holds TMPDIR. HERMES_BENCH_STORE_MIB adds a
 // store size.
-func BenchmarkSnapshotPause(b *testing.B) {
+func BenchmarkSnapshotMode(b *testing.B) {
 	sizes := []int{16, 128, 512}
 	if raw := os.Getenv("HERMES_BENCH_STORE_MIB"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -58,53 +61,71 @@ func BenchmarkSnapshotPause(b *testing.B) {
 			const record = 256 << 10
 			rng := rand.New(rand.NewPCG(1, uint64(mib)))
 			value := make([]byte, record)
-			for i := range mib << 20 / record {
+			id := uint64(0)
+			put := func(key string) {
 				for j := range value {
 					value[j] = byte(rng.Uint32())
 				}
-				q := Request{Key: fmt.Sprintf("key-%06d", i), ID: uint64(i + 1), Kind: Put, Write: &Value{Value: value}}
+				id++
+				q := Request{Key: key, ID: id, Kind: Put, Write: &Value{Value: value}}
 				_, done, err := r.Try(q)
 				if !done && err == nil {
 					r.admit(q.Key)
 					_, done, err = r.Try(q)
 				}
 				if !done || err != nil {
-					b.Fatalf("put %d: done=%t err=%v", i, done, err)
+					b.Fatalf("put %s: done=%t err=%v", key, done, err)
 				}
 			}
+			for i := range mib << 20 / record {
+				put(fmt.Sprintf("key-%06d", i))
+			}
 
-			var closing, copying, opening time.Duration
-			var stats storesync.SnapshotStats
+			var beginning, ending, idle time.Duration
+			var size int64
 			rounds := 0
 			b.ResetTimer()
 			for b.Loop() {
-				// What Replica.snapshot does, with a clock between the steps.
-				r.mu.Lock()
-				t0 := time.Now()
-				r.disk.suspend()
-				t1 := time.Now()
-				snap, got, err := storesync.Snapshot(r.disk.path, 0)
-				t2 := time.Now()
-				rerr := r.disk.resume()
-				t3 := time.Now()
-				r.mu.Unlock()
-				if err != nil || rerr != nil {
-					b.Fatalf("snapshot: %v; reopening: %v", err, rerr)
+				// Once with nothing written in the mode.
+				if _, _, err := r.beginSnapshot(); err != nil {
+					b.Fatal(err)
 				}
-				closing, copying, opening = closing+t1.Sub(t0), copying+t2.Sub(t1), opening+t3.Sub(t2)
-				stats = got
-				rounds++
+				t := time.Now()
+				if err := r.endSnapshot(storesync.RemoveLog); err != nil {
+					b.Fatal(err)
+				}
+				idle += time.Since(t)
+				t0 := time.Now()
+				_, files, err := r.beginSnapshot()
+				t1 := time.Now()
+				if err != nil {
+					b.Fatal(err)
+				}
 				b.StopTimer()
-				storesync.Discard(snap)
+				size = 0
+				for _, f := range files {
+					if info, err := os.Stat(f); err == nil {
+						size += info.Size()
+					}
+				}
+				for i := range 4 {
+					put(fmt.Sprintf("key-%06d", i)) // a megabyte, written in the mode
+				}
 				b.StartTimer()
+				t2 := time.Now()
+				err = r.endSnapshot(storesync.RemoveLog)
+				t3 := time.Now()
+				if err != nil {
+					b.Fatal(err)
+				}
+				beginning, ending = beginning+t1.Sub(t0), ending+t3.Sub(t2)
+				rounds++
 			}
 			ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 / float64(rounds) }
-			b.ReportMetric(ms(closing), "close-ms")
-			b.ReportMetric(ms(copying), "snapshot-ms")
-			b.ReportMetric(ms(opening), "reopen-ms")
-			b.ReportMetric(ms(closing+copying+opening), "paused-ms")
-			b.ReportMetric(float64(stats.Bytes)/(1<<20), "store-MiB")
-			b.ReportMetric(float64(stats.Cloned)/float64(max(stats.Files, 1)), "cloned")
+			b.ReportMetric(ms(beginning), "begin-ms")
+			b.ReportMetric(ms(ending), "end-ms")
+			b.ReportMetric(ms(idle), "end-idle-ms")
+			b.ReportMetric(float64(size)/(1<<20), "store-MiB")
 		})
 	}
 }

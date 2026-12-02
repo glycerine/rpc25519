@@ -75,19 +75,14 @@ func (h *precopyHarness) precopy(name string, pc storesync.PrecopyConfig) (store
 	return stats, err
 }
 
-func beside(dir string) []string {
-	left, _ := filepath.Glob(dir + ".*")
-	return left
-}
-
 // A node pre-copies while the tablespace serves, and then joins.
 //
 // During the pre-copy nothing changes for the members: the roster and its
 // version stay as they were, and the member that gives the copy takes writes
-// throughout, closing its database only for the snapshots. The node's own
-// store is not touched. When the node joins, the view change gives it the
-// store directory as it would any new member, but the push starts from the
-// pre-copy and sends what changed since, not the store.
+// throughout, on a database that is in snapshot mode and never closed. The
+// node's own store is not touched. When the node joins, the view change
+// gives it the store directory as it would any new member, but the push
+// starts from the pre-copy and sends what differs, not the store.
 func TestPrecopyThenJoin(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	synctest.Test(t, func(t *testing.T) {
@@ -139,7 +134,9 @@ func TestPrecopyThenJoin(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 		}()
-		stats, err := h.precopy("b", storesync.PrecopyConfig{Rounds: 3, Settle: 64 << 10})
+		// Two rounds, though the first settles it: the second starts from
+		// what the first left, the frozen files with the log replayed.
+		stats, err := h.precopy("b", storesync.PrecopyConfig{Rounds: 2, Settle: 1})
 		close(stop)
 		during := <-written
 		if err != nil {
@@ -149,12 +146,15 @@ func TestPrecopyThenJoin(t *testing.T) {
 			t.Fatalf("no pre-copy was made: %+v", stats)
 		}
 		for i, r := range stats.Rounds {
-			t.Logf("round %d: %d bytes sent; the giver's database was closed for %v to snapshot %d files, %d bytes (%d cloned)",
-				i+1, r.Sent, r.Snapshot.Paused, r.Snapshot.Files, r.Snapshot.Bytes, r.Snapshot.Cloned)
+			t.Logf("round %d: %d bytes sent; %d files of %d bytes, and a log of %d bytes in %d files",
+				i+1, r.Sent, r.Files, r.Bytes, r.Log, r.Segments)
 		}
 		whole := stats.Rounds[0].Sent
 		if whole < records*size || stats.Rounds[0].From != a.replica.id {
 			t.Fatalf("the first round sent %d bytes from %q; want the %d-byte store from %s", whole, stats.Rounds[0].From, records*size, a.replica.id)
+		}
+		if len(stats.Rounds) != 2 || stats.Rounds[1].Sent > whole/3 || stats.Rounds[0].Segments < 1 || stats.Rounds[0].Log == 0 {
+			t.Fatalf("rounds %+v; want a second that sends little, because the node replayed the log of the first", stats.Rounds)
 		}
 		if during == 0 {
 			t.Fatal("no write was acknowledged while the node pre-copied")
@@ -167,13 +167,16 @@ func TestPrecopyThenJoin(t *testing.T) {
 			t.Fatalf("the roster changed while a node pre-copied: %v with %d members, was %v", after.View.Short(), len(after.Members), before.View.Short())
 		}
 		a.replica.mu.Lock()
-		snapshot, open, failed := a.replica.lastSnapshot, a.replica.open(), a.replica.storeErr
+		frozen, open, failed := a.replica.disk.frozen, a.replica.open(), a.replica.storeErr
 		a.replica.mu.Unlock()
-		if snapshot.Files == 0 || !open || failed != nil {
-			t.Fatalf("the giver after the pre-copy: snapshot %+v, serving %t, store error %v", snapshot, open, failed)
+		if frozen || !open || failed != nil {
+			t.Fatalf("the giver after the pre-copy: in snapshot mode %t, serving %t, store error %v", frozen, open, failed)
 		}
-		if left := beside(a.replica.disk.path); len(left) != 0 {
-			t.Fatalf("left beside the giver's store: %v", left)
+		if !everInSnapshot(a.replica.disk.path) {
+			t.Fatal("the giver's database was never in snapshot mode")
+		}
+		if left := append(snapshotLeft(a.replica.disk.path), beside(a.replica.disk.path)...); len(left) != 0 {
+			t.Fatalf("left in or beside the giver's store: %v", left)
 		}
 		// The node has a pre-copy from a, and still no store.
 		if got := storesync.PrecopyGiver(h.store("b")); got != a.replica.id {
@@ -341,11 +344,101 @@ func TestPrecopySkipped(t *testing.T) {
 		if left := beside(h.store("b")); len(left) != 0 {
 			t.Fatalf("a skipped pre-copy left %v", left)
 		}
+		if everInSnapshot(a.replica.disk.path) {
+			t.Fatal("a member put its database into snapshot mode for a node that did not pre-copy")
+		}
+	})
+}
+
+// A node joins while a member is giving a pre-copy to some other node, so
+// that the member's database is in snapshot mode. That member does not give
+// its directory: closed in that mode, the directory is not the database.
+// With nobody else to give one, the node is brought to the view's image key
+// by key, by a member whose database stays open and in snapshot mode
+// throughout. The pair then serves, and the member leaves the mode when its
+// pre-copy is done, with everything in its store.
+func TestJoinWhileAMemberGivesAPrecopy(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	synctest.Test(t, func(t *testing.T) {
+		h := newPrecopyHarness(t, 98, 830)
+		defer h.done()
+		id := uint64(0)
+		put := func(s *Service, key, v string) {
+			id++
+			h11Do(t, s, Request{Key: key, ID: id, Kind: Put, Write: Bytes(v)})
+		}
+		get := func(s *Service, key string) string {
+			id++
+			got := h11Do(t, s, Request{Key: key, ID: id})
+			if got.Before == nil {
+				return ""
+			}
+			return string(got.Before.Value)
+		}
+		a, stopA := h.start("a")
+		defer stopA()
+		waitInstalled(t, a, 1)
+		for i := range 8 {
+			put(a, fmt.Sprintf("key-%d", i), strings.Repeat("v", 50<<10))
+		}
+		// As at the start of a round for some node that is pre-copying.
+		if _, _, err := a.beginPrecopy(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		a.replica.mu.Lock()
-		gave := a.replica.lastSnapshot.Files
+		handle := a.replica.disk.db
 		a.replica.mu.Unlock()
-		if gave != 0 {
-			t.Fatal("a member made a snapshot for a node that did not pre-copy")
+		put(a, "in-snapshot-mode", "written before b joined")
+
+		b, stopB := h.start("b")
+		defer stopB()
+		waitInstalled(t, a, 2)
+		waitInstalled(t, b, 2)
+		b.replica.mu.Lock()
+		taken := b.replica.lastSync
+		b.replica.mu.Unlock()
+		if taken.from != "" {
+			t.Fatalf("the node was given a store directory by %q, whose database was in snapshot mode", taken.from)
+		}
+		a.replica.mu.Lock()
+		same, frozen := a.replica.disk.db == handle, a.replica.disk.frozen
+		a.replica.mu.Unlock()
+		if !same || !frozen {
+			t.Fatalf("the member's database through the view change: same handle %t, in snapshot mode %t", same, frozen)
+		}
+		if get(b, "key-5") != strings.Repeat("v", 50<<10) || get(b, "in-snapshot-mode") != "written before b joined" {
+			t.Fatal("the node that joined does not hold what the member holds")
+		}
+		put(b, "through-b", "while a was in snapshot mode")
+		if get(a, "through-b") != "while a was in snapshot mode" {
+			t.Fatal("a write through the new member did not reach the member in snapshot mode")
+		}
+
+		// The pre-copy ends. The member is in ordinary mode, holding all of it.
+		if err := a.endPrecopy(t.Context(), storesync.RemoveLog); err != nil {
+			t.Fatal(err)
+		}
+		put(a, "after", "the snapshot")
+		if get(b, "after") != "the snapshot" || get(a, "in-snapshot-mode") != "written before b joined" {
+			t.Fatal("the pair does not serve after the member left snapshot mode")
+		}
+		path := a.replica.disk.path
+		if left := append(snapshotLeft(path), beside(path)...); len(left) != 0 {
+			t.Fatalf("left in or beside the member's store: %v", left)
+		}
+		// And now it gives its directory again: a third node is given one.
+		c, stopC := h.start("c")
+		defer stopC()
+		waitInstalled(t, a, 3)
+		waitInstalled(t, c, 3)
+		c.replica.mu.Lock()
+		taken = c.replica.lastSync
+		c.replica.mu.Unlock()
+		if taken.from == "" {
+			t.Fatal("no member gave the third node its directory, though none was in snapshot mode")
+		}
+		if get(c, "through-b") != "while a was in snapshot mode" {
+			t.Fatal("the third node does not hold what the members hold")
 		}
 	})
 }

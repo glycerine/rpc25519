@@ -12,12 +12,13 @@ import (
 	"github.com/glycerine/rpc25519/tube"
 )
 
-// Directory sync over real TCP connections and real directories: a second
-// member joins a tablespace that holds a megabyte and is given the founder's
-// store directory by jsync. The simulated-network tests cover the protocol;
-// this one covers the sockets. It waits out real leases, so it is skipped
-// with -short.
-func TestDirectorySyncOverTCP(t *testing.T) {
+// Directory sync by jsync over real rpc25519 connections and real
+// directories: a second member joins a tablespace that holds a megabyte and
+// is given the founder's store directory through the jsync API, on whatever
+// transport rpc25519 is configured for. The simulated-network tests cover
+// the protocol; this one covers a real network. It waits out real leases, so
+// it is skipped with -short.
+func TestDirectorySyncByJsyncOverRealConnections(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits out real membership leases")
 	}

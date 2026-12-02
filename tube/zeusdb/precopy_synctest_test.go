@@ -74,11 +74,6 @@ func (h *precopyHarness) precopy(name string, pc storesync.PrecopyConfig) (store
 	return stats, err
 }
 
-func beside(dir string) []string {
-	left, _ := filepath.Glob(dir + ".*")
-	return left
-}
-
 func (h *precopyHarness) taken(s *Service) (got syncStats) {
 	h.t.Helper()
 	if err := s.onLoop(h.t.Context(), func() { got = s.lastSync }); err != nil {
@@ -91,12 +86,12 @@ func (h *precopyHarness) taken(s *Service) (got syncStats) {
 //
 // During the pre-copy nothing changes for the members: the roster and its
 // version stay as they were, and the member that gives the copy takes
-// transactions throughout, closing its database only for the snapshots. The
-// node's own store is not touched. When the node joins, the view change
-// gives it the store directory as it would any new member, but the push
-// starts from the pre-copy and sends what changed since, not the store.
+// transactions throughout, on a database that is in snapshot mode and never
+// closed. The node's own store is not touched. When the node joins, the view
+// change gives it the store directory as it would any new member, but the
+// push starts from the pre-copy and sends what differs, not the store.
 //
-// The slots that the giver accepted before its snapshots have long been
+// The slots that the giver accepted while it gave the pre-copy have long been
 // validated and dropped when the node joins. The node must not present the
 // pre-copy as a store of that view, or the view change would look for them.
 func TestPrecopyThenJoin(t *testing.T) {
@@ -133,7 +128,9 @@ func TestPrecopyThenJoin(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 		}()
-		stats, err := h.precopy("b", storesync.PrecopyConfig{Rounds: 3, Settle: 64 << 10})
+		// Two rounds, though the first settles it: the second starts from
+		// what the first left, the frozen files with the log replayed.
+		stats, err := h.precopy("b", storesync.PrecopyConfig{Rounds: 2, Settle: 1})
 		close(stop)
 		during := <-written
 		if err != nil {
@@ -143,12 +140,15 @@ func TestPrecopyThenJoin(t *testing.T) {
 			t.Fatalf("no pre-copy was made: %+v", stats)
 		}
 		for i, r := range stats.Rounds {
-			t.Logf("round %d: %d bytes sent; the giver's database was closed for %v to snapshot %d files, %d bytes (%d cloned)",
-				i+1, r.Sent, r.Snapshot.Paused, r.Snapshot.Files, r.Snapshot.Bytes, r.Snapshot.Cloned)
+			t.Logf("round %d: %d bytes sent; %d files of %d bytes, and a log of %d bytes in %d files",
+				i+1, r.Sent, r.Files, r.Bytes, r.Log, r.Segments)
 		}
 		whole := stats.Rounds[0].Sent
 		if whole < records*size || stats.Rounds[0].From != a.id {
 			t.Fatalf("the first round sent %d bytes from %q; want the %d-byte store from %s", whole, stats.Rounds[0].From, records*size, a.id)
+		}
+		if len(stats.Rounds) != 2 || stats.Rounds[1].Sent > whole/3 || stats.Rounds[0].Segments < 1 || stats.Rounds[0].Log == 0 {
+			t.Fatalf("rounds %+v; want a second that sends little, because the node replayed the log of the first", stats.Rounds)
 		}
 		if during == 0 {
 			t.Fatal("no transaction was answered while the node pre-copied")
@@ -158,22 +158,24 @@ func TestPrecopyThenJoin(t *testing.T) {
 		// Nothing changed for the members.
 		var after tube.RMVersionTuple
 		var members int
-		var snapshot storesync.SnapshotStats
-		var serving bool
+		var frozen, serving bool
 		var failed error
 		var path string
 		_ = a.onLoop(t.Context(), func() {
 			after, members = a.m.roster.View, len(a.m.ids)
-			snapshot, serving, failed, path = a.lastSnapshot, a.leased(), a.fatal(), a.disk.path
+			frozen, serving, failed, path = a.disk.frozen, a.leased(), a.fatal(), a.disk.path
 		})
 		if !after.VersionEqual(&before) || members != 1 {
 			t.Fatalf("the roster changed while a node pre-copied: %v with %d members, was %v", after.Short(), members, before.Short())
 		}
-		if snapshot.Files == 0 || !serving || failed != nil {
-			t.Fatalf("the giver after the pre-copy: snapshot %+v, serving %t, error %v", snapshot, serving, failed)
+		if frozen || !serving || failed != nil {
+			t.Fatalf("the giver after the pre-copy: in snapshot mode %t, serving %t, error %v", frozen, serving, failed)
 		}
-		if left := beside(path); len(left) != 0 {
-			t.Fatalf("left beside the giver's store: %v", left)
+		if !everInSnapshot(path) {
+			t.Fatal("the giver's database was never in snapshot mode")
+		}
+		if left := append(snapshotLeft(path), beside(path)...); len(left) != 0 {
+			t.Fatalf("left in or beside the giver's store: %v", left)
 		}
 		// The node has a pre-copy from a, and still no store.
 		if got := storesync.PrecopyGiver(h.store("b")); got != a.id {
@@ -326,71 +328,83 @@ func TestPrecopySkipped(t *testing.T) {
 		if left := beside(h.store("b")); len(left) != 0 {
 			t.Fatalf("a skipped pre-copy left %v", left)
 		}
-		var gave int
-		_ = a.onLoop(t.Context(), func() { gave = a.lastSnapshot.Files })
-		if gave != 0 {
-			t.Fatal("a member made a snapshot for a node that did not pre-copy")
+		var path string
+		_ = a.onLoop(t.Context(), func() { path = a.disk.path })
+		if everInSnapshot(path) {
+			t.Fatal("a member put its database into snapshot mode for a node that did not pre-copy")
 		}
 	})
 }
 
-// A snapshot can keep the giver's database closed for a long time: where the
-// filesystem cannot clone, for as long as it takes to copy the store. The
-// giver answers nothing meanwhile, but it must keep its seat. An RMember
-// stops its heartbeats once ten of its grants have not been taken, which is
-// about ten seconds; the czar then drops the member, or, if the member is the
-// czar, its lease runs out. Here the database is closed for a minute.
-// Without storesync.HoldUpcalls the roster changes under the giver; with it,
-// nothing but the wait is seen.
-func TestLongSnapshotKeepsTheGiverInTheRoster(t *testing.T) {
+// A node joins while a member is giving a pre-copy to some other node, so
+// that the member's database is in snapshot mode. That member does not give
+// its directory: closed in that mode, the directory is not the database.
+// With nobody else to give one, the node is brought to the view's image
+// record by record, by a member whose database stays open and in snapshot
+// mode throughout. The pair then serves, and the member leaves the mode when
+// its pre-copy is done, with everything in its store.
+func TestJoinWhileAMemberGivesAPrecopy(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	synctest.Test(t, func(t *testing.T) {
 		h := newPrecopyHarness(t, 101, 833)
 		defer h.done()
+		value := strings.Repeat("v", 50<<10)
 		a, stopA := h.start("a")
 		defer stopA()
 		waitRoster(t, a, 1)
-		mustTx(t, a, Transaction{txPut("k", strings.Repeat("v", 64<<10))})
+		for i := range 8 {
+			mustTx(t, a, Transaction{txPut(fmt.Sprintf("key-%d", i), value)})
+		}
+		// As at the start of a round for some node that is pre-copying.
+		if _, _, err := a.beginSnapshot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		handle, _, _ := state(t, a)
+		mustTx(t, a, Transaction{txPut("in-snapshot-mode", "written before b joined")})
+
 		b, stopB := h.start("b")
 		defer stopB()
 		waitRoster(t, a, 2)
 		waitRoster(t, b, 2)
-		view := func(s *Service) (v tube.RMVersionTuple, members int) {
-			_ = s.onLoop(t.Context(), func() {
-				if s.observed != nil {
-					v, members = s.observed.View, len(s.observed.Members)
-				}
-			})
-			return
+		if taken := h.taken(b); taken.from != "" {
+			t.Fatalf("the node was given a store directory by %q, whose database was in snapshot mode", taken.from)
 		}
-		before, _ := view(a)
+		if db, frozen, failed := state(t, a); db != handle || !frozen || failed != nil {
+			t.Fatalf("the member's database through the view change: same handle %t, in snapshot mode %t, error %v", db == handle, frozen, failed)
+		}
+		got := mustTx(t, b, Transaction{txGet("key-5"), txGet("in-snapshot-mode")})
+		if got.Before[0] == nil || string(got.Before[0].Val) != value || got.Before[1] == nil || string(got.Before[1].Val) != "written before b joined" {
+			t.Fatal("the node that joined does not hold what the member holds")
+		}
+		mustTx(t, b, Transaction{txPut("through-b", "while a was in snapshot mode")})
+		if got := mustTx(t, a, Transaction{txGet("through-b")}); got.Before[0] == nil || string(got.Before[0].Val) != "while a was in snapshot mode" {
+			t.Fatal("a write through the new member did not reach the member in snapshot mode")
+		}
 
-		const closed = time.Minute
-		for _, s := range []*Service{a, b} {
-			_ = s.onLoop(t.Context(), func() { s.whileClosed = func() { time.Sleep(closed) } })
+		// The pre-copy ends. The member is in ordinary mode, holding all of it.
+		if err := a.endSnapshot(t.Context(), storesync.RemoveLog); err != nil {
+			t.Fatal(err)
 		}
-		stats, err := h.precopy("c", storesync.PrecopyConfig{Rounds: 1})
-		if err != nil || len(stats.Rounds) != 1 {
-			t.Fatalf("pre-copy from a member whose snapshot takes long: %+v, %v", stats, err)
+		mustTx(t, a, Transaction{txPut("after", "the snapshot")})
+		got = mustTx(t, b, Transaction{txGet("after"), txGet("in-snapshot-mode")})
+		if got.Before[0] == nil || string(got.Before[0].Val) != "the snapshot" || got.Before[1] == nil {
+			t.Fatal("the pair does not serve after the member left snapshot mode")
 		}
-		if paused := stats.Rounds[0].Snapshot.Paused; paused < closed {
-			t.Fatalf("the giver's database was closed for %v; the test meant %v", paused, closed)
+		var path string
+		_ = a.onLoop(t.Context(), func() { path = a.disk.path })
+		if left := append(snapshotLeft(path), beside(path)...); len(left) != 0 {
+			t.Fatalf("left in or beside the member's store: %v", left)
 		}
-		// The roster is as it was, at both members, and stays so past the
-		// leases that would have run out.
-		time.Sleep(20 * time.Second)
-		for _, s := range []*Service{a, b} {
-			if after, members := view(s); !after.VersionEqual(&before) || members != 2 {
-				t.Fatalf("the roster at %s changed while a member's database was closed for a snapshot: %v with %d members, was %v",
-					s.id, after.Short(), members, before.Short())
-			}
+		// And now it gives its directory again: a third node is given one.
+		c, stopC := h.start("c")
+		defer stopC()
+		waitRoster(t, a, 3)
+		waitRoster(t, c, 3)
+		if taken := h.taken(c); taken.from == "" {
+			t.Fatal("no member gave the third node its directory, though none was in snapshot mode")
 		}
-		// And the pair serves.
-		waitRoster(t, a, 2)
-		waitRoster(t, b, 2)
-		mustTx(t, a, Transaction{txPut("after", "the long snapshot")})
-		if got := mustTx(t, b, Transaction{txGet("after")}); got.Before[0] == nil || string(got.Before[0].Val) != "the long snapshot" {
-			t.Fatal("the members do not serve after a long snapshot")
+		if got := mustTx(t, c, Transaction{txGet("through-b")}); got.Before[0] == nil || string(got.Before[0].Val) != "while a was in snapshot mode" {
+			t.Fatal("the third node does not hold what the members hold")
 		}
 	})
 }
