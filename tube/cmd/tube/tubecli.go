@@ -15,6 +15,7 @@ package main
 
 import (
 	//"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -200,8 +201,13 @@ func showArchive(path string) (exitCode int) {
 		return 1
 	}
 	//vv("using path = '%v'", path)
-	_, state, err := cfg.NewRaftStatePersistor(path, node, true)
-	if err != nil {
+	// This opens the key-value store beside the archive, and YogaDB admits
+	// one owner of a database directory at a time: a node that is running
+	// on this state owns its store. The raft state is shown all the same.
+	state, release, err := cfg.OpenSavedState(path, node)
+	defer release()
+	storeNotOpened := errors.Is(err, tube.ErrStoreNotOpened)
+	if err != nil && !storeNotOpened {
 		fmt.Printf("error: tube -a show archive path='%v'; load error: %v\n", path, err)
 		return 1
 	}
@@ -219,6 +225,8 @@ func showArchive(path string) (exitCode int) {
 				fmt.Printf("       key: '%v': %v\n", key, tube.StringFromVtype(leaf.Value, leaf.Vtype))
 			}
 		}
+	} else if storeNotOpened {
+		fmt.Printf("The key-value store is not shown: %v\nIf a node is running on this state, it owns its store; stop it to see what the store holds.\n", err)
 	} else {
 		fmt.Printf("(nil KVstore)\n")
 	}

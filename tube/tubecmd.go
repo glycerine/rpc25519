@@ -2,6 +2,7 @@ package tube
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -148,19 +149,28 @@ func (cfg *TubeConfig) RunTubeServiceMain(cmdCfg *ConfigTubeCmd) {
 	node := NewTubeNode(cfg.MyName, cfg)
 
 	path := node.GetPersistorPath()
-	_, state, err := cfg.NewRaftStatePersistor(path, node, true)
-	if err != nil {
+	// Read what this node has saved, to print it under -log. That opens the
+	// node's key-value store, and YogaDB admits one owner of a database
+	// directory at a time; release lets go of it again.
+	state, release, err := cfg.OpenSavedState(path, node)
+	storeNotOpened := errors.Is(err, ErrStoreNotOpened)
+	if err != nil && !storeNotOpened {
 		alwaysPrintf("ignoring state restore error, probably none avail: '%v'", err)
 		state = nil
 	}
 
 	if cmdCfg.ShowLog {
-		if err != nil {
+		if err != nil && !storeNotOpened {
 			alwaysPrintf("tube -log cannot proceed: no state file available.")
 			os.Exit(1)
 		}
 		// dump on-disk state (moved to tube/kv.go)
 		state.DumpStdoutAnnotatePath(path)
+		if storeNotOpened {
+			// The raft state and the log are files of their own and are
+			// shown all the same.
+			fmt.Printf("\nThe key-value store is not shown: %v\nIf this node is running, it owns its store; stop it to see what the store holds.\n", err)
+		}
 
 		// dump log
 		fmt.Printf("\ncfg.InitialLeaderName = '%v'; cfg.MyName = '%v'\n", cfg.InitialLeaderName, cfg.MyName)
@@ -168,8 +178,15 @@ func (cfg *TubeConfig) RunTubeServiceMain(cmdCfg *ConfigTubeCmd) {
 		err = node.DumpRaftWAL(nil)
 		panicOn(err)
 
+		release()
 		os.Exit(0)
 	}
+	if storeNotOpened {
+		alwaysPrintf("this node's key-value store could not be opened to look at it: '%v'", err)
+	}
+	// The node opens its store itself when it starts. Had this still got
+	// it, the node would take its own store for damaged.
+	release()
 
 	ctx := node.Ctx // peer's Ctx
 

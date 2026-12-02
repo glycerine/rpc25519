@@ -2,6 +2,7 @@ package tube
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -55,6 +56,38 @@ func (cfg *TubeConfig) newRaftStatePersistor_NODISK(node *TubeNode) (s *raftStat
 
 func (cfg *TubeConfig) NewRaftStatePersistor(path string, node *TubeNode, readOnly bool) (s *raftStatePersistor, state *RaftState, error error) {
 	return cfg.newRaftStatePersistor(path, node, readOnly, false)
+}
+
+// ErrStoreNotOpened is returned, together with the raft state, by a
+// read-only open of a node's saved state whose key-value store could not be
+// opened. The usual reason is that the node is running: YogaDB admits one
+// owner of a database directory at a time, in one process or across several.
+var ErrStoreNotOpened = errors.New("the node's key-value store could not be opened")
+
+// OpenSavedState opens, for reading, the raft state saved at path and the
+// key-value store of node beside it. tube -log and tube -a print what it
+// returns, and the tube command looks at it before it starts its node. The
+// caller reads what it wants and then calls done.
+//
+// done lets go of the store. It must be called before the node is started
+// in this process: YogaDB admits one owner of a database directory at a
+// time, and a node that finds its store held by someone else takes it for
+// damaged.
+//
+// For the same reason the store cannot be opened while a node is running on
+// it, in this process or in another. The raft state is then still returned
+// as it was saved, with a nil KVstore, and err wraps ErrStoreNotOpened and
+// what YogaDB said.
+func (cfg *TubeConfig) OpenSavedState(path string, node *TubeNode) (state *RaftState, done func(), err error) {
+	saver, state, err := cfg.newRaftStatePersistor(path, node, true, false)
+	return state, func() {
+		if state != nil {
+			state.KVstore.Close()
+		}
+		if saver != nil {
+			saver.close()
+		}
+	}, err
 }
 
 // Only the node-startup path may keep an unavailable application behind PAR's
@@ -161,6 +194,14 @@ func (cfg *TubeConfig) newRaftStatePersistor(path string, node *TubeNode, readOn
 		image := KVStore{Leafz: state.KVstore.Leafz, Tables: state.KVstore.Tables,
 			LeafTables: state.KVstore.LeafTables, SnapshotValid: portable}
 		err = state.KVstore.Open(s.kvPath, false)
+		if err != nil && readOnly {
+			// A reader is still given the raft state as it was saved. The
+			// store is somebody else's just now, usually a running node's,
+			// or it cannot be opened at all.
+			s.close()
+			state.KVstore = nil
+			return nil, state, fmt.Errorf("%w: %w", ErrStoreNotOpened, err)
+		}
 		if err == nil {
 			var restored *RaftState
 			restored, err = s.parRestoreApplication(state, portable)
