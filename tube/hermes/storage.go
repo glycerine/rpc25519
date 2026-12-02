@@ -50,6 +50,23 @@ type replicaStore struct {
 
 type installStats struct{ written, removed int }
 
+// lockName is the file in a store directory that says the directory is a
+// Hermes store, and that the replica which has the store open holds a lock
+// on. Every replica has its own: it is not pushed with the directory
+// (storesync.PushStore), and a replica that is given a directory puts its
+// own there (markStore).
+const lockName = "hermes.lock"
+
+// markStore makes dir, a directory that this replica was given, a Hermes
+// store directory: it creates the lock file there, which the push left out.
+func markStore(dir string) error {
+	f, err := os.OpenFile(filepath.Join(dir, lockName), os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 func storeConfig(noDisk bool) *yogadb.Config {
 	return &yogadb.Config{NoDisk: noDisk, DisableBackgroundFlush: noDisk, AutoVacuumPct: 0.2}
 }
@@ -224,11 +241,11 @@ func (r *Replica) openStoreAs(path, cluster, tablespace string, noDisk, reopen, 
 			return err
 		}
 		if len(entries) > 0 {
-			if _, err := os.Stat(filepath.Join(dir, "hermes.lock")); err != nil {
+			if _, err := os.Stat(filepath.Join(dir, lockName)); err != nil {
 				return fmt.Errorf("directory %q already contains non-Hermes data", dir)
 			}
 		}
-		d.lock, err = vfs.Default.Lock(filepath.Join(dir, "hermes.lock"))
+		d.lock, err = vfs.Default.Lock(filepath.Join(dir, lockName))
 		if err != nil {
 			return fmt.Errorf("lock Hermes database %q: %w", dir, err)
 		}

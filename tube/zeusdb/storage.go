@@ -66,6 +66,23 @@ type retiredRows struct {
 // installStats says what the last install did to the record rows.
 type installStats struct{ kept, written, removed int }
 
+// lockName is the file in a store directory that says the directory is a
+// ZeusDB store, and that the replica which has the store open holds a lock
+// on. Every replica has its own: it is not pushed with the directory
+// (storesync.PushStore), and a replica that is given a directory puts its
+// own there (markStore).
+const lockName = "zeusdb.lock"
+
+// markStore makes dir, a directory that this replica was given, a ZeusDB
+// store directory: it creates the lock file there, which the push left out.
+func markStore(dir string) error {
+	f, err := os.OpenFile(filepath.Join(dir, lockName), os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 // update runs one write transaction and counts it when it commits.
 func (d *replicaStore) update(fn func(tx *yogadb.WriteTx) error) error {
 	if d.db == nil {
@@ -234,11 +251,11 @@ func openStoreAs(id, path, cluster, tablespace string, noDisk, reopen bool) (sto
 			return nil, err
 		}
 		if len(entries) > 0 {
-			if _, err := os.Stat(filepath.Join(dir, "zeusdb.lock")); err != nil {
+			if _, err := os.Stat(filepath.Join(dir, lockName)); err != nil {
 				return nil, fmt.Errorf("directory %q already contains non-ZeusDB data", dir)
 			}
 		}
-		d.lock, err = vfs.Default.Lock(filepath.Join(dir, "zeusdb.lock"))
+		d.lock, err = vfs.Default.Lock(filepath.Join(dir, lockName))
 		if err != nil {
 			return nil, fmt.Errorf("lock ZeusDB database %q: %w", dir, err)
 		}

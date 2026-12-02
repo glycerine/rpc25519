@@ -118,6 +118,10 @@ func (r *Replica) takeDir(ctx context.Context, target Roster, plan Plan, mine Re
 		n, err := net.sync(ctx, id, target.Routes[id], target.View, staging)
 		net.expect("")
 		if err == nil {
+			// The giver's lock file stayed with the giver.
+			err = markStore(staging)
+		}
+		if err == nil {
 			err = storesync.Commit(path, staging)
 		}
 		if err == nil {
@@ -170,7 +174,8 @@ func (p *circuitPeer) give(from string, q SyncRequest) (SyncReply, bool) {
 	node := p.svc.member.TubeClient()
 	ctx, cancel := context.WithTimeout(p.ctx, storesync.Timeout)
 	defer cancel()
-	sent, err := storesync.Push(ctx, node.Srv, p.local.BaseServerName,
+	// Without the lock files: this replica holds the lock on its own.
+	sent, err := storesync.PushStore(ctx, node.Srv, p.local.BaseServerName,
 		syncServicePrefix+r.id, syncServicePrefix+from, addr, dir, q.Dir)
 	if err != nil {
 		return SyncReply{}, false

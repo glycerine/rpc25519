@@ -66,9 +66,10 @@ func (s *Service) startDirSync() error {
 }
 
 // pushDir runs on the giver: it sends the directory from to the taker's
-// directory to.
+// directory to, without the lock files: this replica holds the lock on its
+// own.
 func (p *circuitPeer) pushDir(ctx context.Context, taker, addr, from, to string) (int64, error) {
-	return storesync.Push(ctx, p.svc.member.TubeClient().Srv, p.local.BaseServerName,
+	return storesync.PushStore(ctx, p.svc.member.TubeClient().Srv, p.local.BaseServerName,
 		syncServicePrefix+p.svc.id, syncServicePrefix+taker, addr, from, to)
 }
 
@@ -165,6 +166,10 @@ func (s *Service) takeDir(ctx context.Context, target Roster, plan Plan, mine Re
 		s.gate.Expect(syncServicePrefix + id)
 		n, err := s.sync(ctx, id, target.Routes[id], target.View, staging)
 		s.gate.Expect("")
+		if err == nil {
+			// The giver's lock file stayed with the giver.
+			err = markStore(staging)
+		}
 		if err == nil {
 			err = storesync.Commit(path, staging)
 		}

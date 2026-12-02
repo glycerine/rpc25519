@@ -238,7 +238,8 @@ func TestPrecopyOfAYogaDBThatIsWrittenTo(t *testing.T) {
 	}
 	sent := finalPush(t, g, c)
 	t.Logf("the push that admits the node: %d bytes sent, of a %d-byte store, after %d more keys", sent, size, total-n)
-	if err := sameTree(tree(t, g.dir), tree(t, c.dir)); err != nil {
+	// Without the lock files: each node has its own, and they are not pushed.
+	if err := sameTree(dataTree(t, g.dir), dataTree(t, c.dir)); err != nil {
 		t.Fatalf("the node's store is not the member's directory: %v", err)
 	}
 	if got := held(t, c.dir, total+1); got != total {

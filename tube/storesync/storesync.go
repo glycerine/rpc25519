@@ -17,6 +17,7 @@ package storesync
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -170,6 +171,50 @@ func Push(ctx context.Context, srv *rpc.Server, baseServerName, localService, re
 			return 0, errors.New("store directory push ended early")
 		}
 	}
+}
+
+// isLockFile reports whether the file at path is a lock file: one whose name
+// ends in .lock, in either case. A store directory holds two, the data
+// plane's own (hermes.lock, zeusdb.lock) and YogaDB's FLEXDB.LOCK.
+func isLockFile(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".lock")
+}
+
+// PushStore sends a store directory as Push does, without its lock files
+// (isLockFile). A member gives its store directory with this.
+//
+// A lock file is not data, and it must not be read by the process that
+// holds the lock on it. The locks are fcntl locks (vfs.FS.Lock), and a
+// process loses such a lock on a file the moment it closes any descriptor
+// for that file, whichever descriptor took the lock. jsync opens and closes
+// every file it pushes. A member that pushed its lock file would go on
+// without the lock, and a second process could open its store.
+//
+// So the push reads a directory beside the store that has a second name for
+// each of the store's files but those (viewFile). The store is not written
+// to while it is pushed; its giver has closed its database. The node that is
+// given the directory puts a lock file of its own there.
+func PushStore(ctx context.Context, srv *rpc.Server, baseServerName, localService, remoteService, addr, from, to string) (int64, error) {
+	from = filepath.Clean(from)
+	view := from + snapshotMark + rpc.NewCryRandSuffix()
+	if err := os.Mkdir(view, 0700); err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(view)
+	canClone := true
+	err := eachFile(from, func(rel string, info fs.FileInfo) error {
+		switch {
+		case info.IsDir():
+			return os.Mkdir(filepath.Join(view, rel), 0700)
+		case isLockFile(rel):
+			return nil
+		}
+		return viewFile(filepath.Join(from, rel), filepath.Join(view, rel), info.Mode().Perm(), &canClone)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return Push(ctx, srv, baseServerName, localService, remoteService, addr, view, to)
 }
 
 // A push must never write into the taker's store. jsync replaces a

@@ -466,7 +466,7 @@ func finalPush(t *testing.T, giver, taker *node) int64 {
 	gate.Expect(names.Sync + giver.id)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	sent, err := Push(ctx, giver.srv, "srv_"+giver.id, names.Sync+giver.id, service, taker.addr, giver.dir, staging)
+	sent, err := PushStore(ctx, giver.srv, "srv_"+giver.id, names.Sync+giver.id, service, taker.addr, giver.dir, staging)
 	gate.Expect("")
 	if err != nil {
 		t.Fatal(err)
