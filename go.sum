@@ -52,6 +52,7 @@ github.com/glycerine/vfs v0.4.2 h1:gJFPZ5dFP0Q3Hf59QzundFm3cN3f7lARwxQeyRY0Eh8=
 github.com/glycerine/vfs v0.4.2/go.mod h1:OAlo4xEAhI107MHenPWeNkdyb2+esPcNUjNPeNmr86U=
 github.com/glycerine/yogadb v0.21.0 h1:UZuKZFuNOITESeUcRjmusbzhRk7PcGXWqalWDze8fuQ=
 github.com/glycerine/yogadb v0.21.0/go.mod h1:yPfRU7VndqcpEsSZbpi0w9gKaSbeSBX2OshLQdqSBJE=
+github.com/glycerine/yogadb v0.21.1/go.mod h1:yPfRU7VndqcpEsSZbpi0w9gKaSbeSBX2OshLQdqSBJE=
 github.com/glycerine/zygomys/v9 v9.6.4 h1:lhSoxXAuiW6vXvrFQh/PbwWEO81hv3cVrMUUZ7o5G1w=
 github.com/glycerine/zygomys/v9 v9.6.4/go.mod h1:+5AzbzmLb9nv3wrE44I7ilaV1dxkm3u2BmkA7+xKCbI=
 github.com/gopherjs/gopherjs v1.17.2 h1:fQnZVsXk8uxXIStYb0N4bGk7jeyTalG/wsZjQ25dO0g=
