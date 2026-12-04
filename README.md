@@ -1,6 +1,29 @@
 rpc25519: ed25519 based RPC for Go/golang
 ==========
 
+* 2026 Dec 4: Please prefer https://github.com/glycerine/rpc_hybrid
+instead of this Go package. It has been broadly hinted
+that 256-bit elliptic curve cryptography is borked. The NSA
+recommends everyone move to post-quantum safe cryptography
+immediately. Our rpc_hybrid (fork of this repo) does this
+for you. You just have to change your Go import paths.
+
+references:
+
+https://words.filippo.io/nsa-advisory/
+
+https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF
+
+As Matthew Prince the CEO of Cloudflare said,
+
+> Do not ignore this. Do not underestimate it...
+> Yes, we were briefed on something. Yes, it's a big deal. 
+> No, we can't give you all the details yet.
+
+https://x.com/eastdakota/status/2128329678633287903
+
+https://an.dywa.ng/ecc.html
+
 * 2026 Oct 17: Tube, our RAFT implementation at rpc25519/tube,
 now provides Protocol Aware Recovery (PAR), to avoid
 data loss when storage faults occur.
