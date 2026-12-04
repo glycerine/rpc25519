@@ -447,6 +447,8 @@ type RequestToSyncPath struct {
 	// contents of every file are compared, and still only the chunks that
 	// differ are sent. (rsync calls this --ignore-times.)
 	IgnoreTimes bool `zid:"41"`
+
+	GiverIgnorePathsRegex string `zid:"42"`
 }
 
 type ProgressUpdate struct {

@@ -1096,7 +1096,7 @@ func (z *RequestToSyncPath) DecodeMsg(dc *msgp.Reader) (err error) {
 
 	var field []byte
 	_ = field
-	const maxFields12zgensym_5b8048e47f8e3c5c_13 = 44
+	const maxFields12zgensym_5b8048e47f8e3c5c_13 = 45
 
 	// -- templateDecodeMsg starts here--
 	var totalEncodedFields12zgensym_5b8048e47f8e3c5c_13 uint32
@@ -1441,6 +1441,12 @@ doneWithStruct12zgensym_5b8048e47f8e3c5c_13:
 			if err != nil {
 				return
 			}
+		case "GiverIgnorePathsRegex_zid42_str":
+			found12zgensym_5b8048e47f8e3c5c_13[42] = true
+			z.GiverIgnorePathsRegex, err = dc.ReadString()
+			if err != nil {
+				return
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -1464,16 +1470,16 @@ doneWithStruct12zgensym_5b8048e47f8e3c5c_13:
 }
 
 // fields of RequestToSyncPath
-var decodeMsgFieldOrder12zgensym_5b8048e47f8e3c5c_13 = []string{"GiverPath_zid00_str", "TakerPath_zid01_str", "TakerModTime_zid02_tim", "TakerFileSize_zid03_i64", "TakerFileMode_zid04_u32", "ToRemotePeerServiceName_zid05_str", "ToRemoteNetAddr_zid06_str", "ToRemoteURL_zid07_str", "ToRemotePeerID_zid08_str", "SyncFromHostname_zid09_str", "SyncFromHostCID_zid10_str", "GiverFullFileBlake3_zid11_str", "TakerFullFileBlake3_zid12_str", "SizeModTimeMatch_zid13_boo", "GiverDirAbs_zid14_str", "Errs_zid15_str", "BytesSent_zid16_i64", "BytesRead_zid17_i64", "RemoteBytesTransferred_zid18_i64", "MoreChunksComming_zid19_boo", "RemoteTakes_zid20_boo", "Precis_zid21_ptr", "Chunks_zid22_ptr", "GiverIsDir_zid23_boo", "TakerIsDir_zid24_boo", "GiverExistsLocal_zid25_boo", "TakerExistsLocal_zid26_boo", "TakerStartsEmpty_zid27_boo", "GiverStartsEmpty_zid28_boo", "TakerTempDir_zid29_str", "TopTakerDirFinal_zid30_str", "GiverModTime_zid31_tim", "GiverFileSize_zid32_i64", "GiverFileMode_zid33_u32", "GiverScanFlags_zid34_u32", "GiverSymLinkTarget_zid35_str", "DryRun_zid36_boo", "OwnershipConveyed_zid37_boo", "UID_zid38_u32", "GID_zid39_u32", "OwnershipSession_zid40_u64", "IgnoreTimes_zid41_boo", "", ""}
+var decodeMsgFieldOrder12zgensym_5b8048e47f8e3c5c_13 = []string{"GiverPath_zid00_str", "TakerPath_zid01_str", "TakerModTime_zid02_tim", "TakerFileSize_zid03_i64", "TakerFileMode_zid04_u32", "ToRemotePeerServiceName_zid05_str", "ToRemoteNetAddr_zid06_str", "ToRemoteURL_zid07_str", "ToRemotePeerID_zid08_str", "SyncFromHostname_zid09_str", "SyncFromHostCID_zid10_str", "GiverFullFileBlake3_zid11_str", "TakerFullFileBlake3_zid12_str", "SizeModTimeMatch_zid13_boo", "GiverDirAbs_zid14_str", "Errs_zid15_str", "BytesSent_zid16_i64", "BytesRead_zid17_i64", "RemoteBytesTransferred_zid18_i64", "MoreChunksComming_zid19_boo", "RemoteTakes_zid20_boo", "Precis_zid21_ptr", "Chunks_zid22_ptr", "GiverIsDir_zid23_boo", "TakerIsDir_zid24_boo", "GiverExistsLocal_zid25_boo", "TakerExistsLocal_zid26_boo", "TakerStartsEmpty_zid27_boo", "GiverStartsEmpty_zid28_boo", "TakerTempDir_zid29_str", "TopTakerDirFinal_zid30_str", "GiverModTime_zid31_tim", "GiverFileSize_zid32_i64", "GiverFileMode_zid33_u32", "GiverScanFlags_zid34_u32", "GiverSymLinkTarget_zid35_str", "DryRun_zid36_boo", "OwnershipConveyed_zid37_boo", "UID_zid38_u32", "GID_zid39_u32", "OwnershipSession_zid40_u64", "IgnoreTimes_zid41_boo", "GiverIgnorePathsRegex_zid42_str", "", ""}
 
-var decodeMsgFieldSkip12zgensym_5b8048e47f8e3c5c_13 = []bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true}
+var decodeMsgFieldSkip12zgensym_5b8048e47f8e3c5c_13 = []bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true}
 
 // fieldsNotEmpty supports omitempty tags
 func (z *RequestToSyncPath) fieldsNotEmpty(isempty []bool) uint32 {
 	if len(isempty) == 0 {
-		return 42
+		return 43
 	}
-	var fieldsInUse uint32 = 42
+	var fieldsInUse uint32 = 43
 	isempty[0] = (len(z.GiverPath) == 0) // string, omitempty
 	if isempty[0] {
 		fieldsInUse--
@@ -1642,6 +1648,10 @@ func (z *RequestToSyncPath) fieldsNotEmpty(isempty []bool) uint32 {
 	if isempty[41] {
 		fieldsInUse--
 	}
+	isempty[42] = (len(z.GiverIgnorePathsRegex) == 0) // string, omitempty
+	if isempty[42] {
+		fieldsInUse--
+	}
 
 	return fieldsInUse
 }
@@ -1653,7 +1663,7 @@ func (z *RequestToSyncPath) EncodeMsg(en *msgp.Writer) (err error) {
 	}
 
 	// honor the omitempty tags
-	var empty_zgensym_5b8048e47f8e3c5c_14 [44]bool
+	var empty_zgensym_5b8048e47f8e3c5c_14 [45]bool
 	fieldsInUse_zgensym_5b8048e47f8e3c5c_15 := z.fieldsNotEmpty(empty_zgensym_5b8048e47f8e3c5c_14[:])
 
 	// map header
@@ -2194,6 +2204,18 @@ func (z *RequestToSyncPath) EncodeMsg(en *msgp.Writer) (err error) {
 		}
 	}
 
+	if !empty_zgensym_5b8048e47f8e3c5c_14[42] {
+		// write "GiverIgnorePathsRegex_zid42_str"
+		err = en.Append(0xbf, 0x47, 0x69, 0x76, 0x65, 0x72, 0x49, 0x67, 0x6e, 0x6f, 0x72, 0x65, 0x50, 0x61, 0x74, 0x68, 0x73, 0x52, 0x65, 0x67, 0x65, 0x78, 0x5f, 0x7a, 0x69, 0x64, 0x34, 0x32, 0x5f, 0x73, 0x74, 0x72)
+		if err != nil {
+			return err
+		}
+		err = en.WriteString(z.GiverIgnorePathsRegex)
+		if err != nil {
+			return
+		}
+	}
+
 	return
 }
 
@@ -2206,7 +2228,7 @@ func (z *RequestToSyncPath) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 
 	// honor the omitempty tags
-	var empty [44]bool
+	var empty [45]bool
 	fieldsInUse := z.fieldsNotEmpty(empty[:])
 	o = msgp.AppendMapHeader(o, fieldsInUse)
 
@@ -2484,6 +2506,12 @@ func (z *RequestToSyncPath) MarshalMsg(b []byte) (o []byte, err error) {
 		o = msgp.AppendBool(o, z.IgnoreTimes)
 	}
 
+	if !empty[42] {
+		// string "GiverIgnorePathsRegex_zid42_str"
+		o = append(o, 0xbf, 0x47, 0x69, 0x76, 0x65, 0x72, 0x49, 0x67, 0x6e, 0x6f, 0x72, 0x65, 0x50, 0x61, 0x74, 0x68, 0x73, 0x52, 0x65, 0x67, 0x65, 0x78, 0x5f, 0x7a, 0x69, 0x64, 0x34, 0x32, 0x5f, 0x73, 0x74, 0x72)
+		o = msgp.AppendString(o, z.GiverIgnorePathsRegex)
+	}
+
 	return
 }
 
@@ -2502,7 +2530,7 @@ func (z *RequestToSyncPath) UnmarshalMsgWithCfg(bts []byte, cfg *msgp.RuntimeCon
 
 	var field []byte
 	_ = field
-	const maxFields16zgensym_5b8048e47f8e3c5c_17 = 44
+	const maxFields16zgensym_5b8048e47f8e3c5c_17 = 45
 
 	// -- templateUnmarshalMsg starts here--
 	var totalEncodedFields16zgensym_5b8048e47f8e3c5c_17 uint32
@@ -2892,6 +2920,13 @@ doneWithStruct16zgensym_5b8048e47f8e3c5c_17:
 			if err != nil {
 				return
 			}
+		case "GiverIgnorePathsRegex_zid42_str":
+			found16zgensym_5b8048e47f8e3c5c_17[42] = true
+			z.GiverIgnorePathsRegex, bts, err = nbs.ReadStringBytes(bts)
+
+			if err != nil {
+				return
+			}
 		default:
 			bts, err = msgp.Skip(bts)
 			if err != nil {
@@ -2915,9 +2950,9 @@ doneWithStruct16zgensym_5b8048e47f8e3c5c_17:
 }
 
 // fields of RequestToSyncPath
-var unmarshalMsgFieldOrder16zgensym_5b8048e47f8e3c5c_17 = []string{"GiverPath_zid00_str", "TakerPath_zid01_str", "TakerModTime_zid02_tim", "TakerFileSize_zid03_i64", "TakerFileMode_zid04_u32", "ToRemotePeerServiceName_zid05_str", "ToRemoteNetAddr_zid06_str", "ToRemoteURL_zid07_str", "ToRemotePeerID_zid08_str", "SyncFromHostname_zid09_str", "SyncFromHostCID_zid10_str", "GiverFullFileBlake3_zid11_str", "TakerFullFileBlake3_zid12_str", "SizeModTimeMatch_zid13_boo", "GiverDirAbs_zid14_str", "Errs_zid15_str", "BytesSent_zid16_i64", "BytesRead_zid17_i64", "RemoteBytesTransferred_zid18_i64", "MoreChunksComming_zid19_boo", "RemoteTakes_zid20_boo", "Precis_zid21_ptr", "Chunks_zid22_ptr", "GiverIsDir_zid23_boo", "TakerIsDir_zid24_boo", "GiverExistsLocal_zid25_boo", "TakerExistsLocal_zid26_boo", "TakerStartsEmpty_zid27_boo", "GiverStartsEmpty_zid28_boo", "TakerTempDir_zid29_str", "TopTakerDirFinal_zid30_str", "GiverModTime_zid31_tim", "GiverFileSize_zid32_i64", "GiverFileMode_zid33_u32", "GiverScanFlags_zid34_u32", "GiverSymLinkTarget_zid35_str", "DryRun_zid36_boo", "OwnershipConveyed_zid37_boo", "UID_zid38_u32", "GID_zid39_u32", "OwnershipSession_zid40_u64", "IgnoreTimes_zid41_boo", "", ""}
+var unmarshalMsgFieldOrder16zgensym_5b8048e47f8e3c5c_17 = []string{"GiverPath_zid00_str", "TakerPath_zid01_str", "TakerModTime_zid02_tim", "TakerFileSize_zid03_i64", "TakerFileMode_zid04_u32", "ToRemotePeerServiceName_zid05_str", "ToRemoteNetAddr_zid06_str", "ToRemoteURL_zid07_str", "ToRemotePeerID_zid08_str", "SyncFromHostname_zid09_str", "SyncFromHostCID_zid10_str", "GiverFullFileBlake3_zid11_str", "TakerFullFileBlake3_zid12_str", "SizeModTimeMatch_zid13_boo", "GiverDirAbs_zid14_str", "Errs_zid15_str", "BytesSent_zid16_i64", "BytesRead_zid17_i64", "RemoteBytesTransferred_zid18_i64", "MoreChunksComming_zid19_boo", "RemoteTakes_zid20_boo", "Precis_zid21_ptr", "Chunks_zid22_ptr", "GiverIsDir_zid23_boo", "TakerIsDir_zid24_boo", "GiverExistsLocal_zid25_boo", "TakerExistsLocal_zid26_boo", "TakerStartsEmpty_zid27_boo", "GiverStartsEmpty_zid28_boo", "TakerTempDir_zid29_str", "TopTakerDirFinal_zid30_str", "GiverModTime_zid31_tim", "GiverFileSize_zid32_i64", "GiverFileMode_zid33_u32", "GiverScanFlags_zid34_u32", "GiverSymLinkTarget_zid35_str", "DryRun_zid36_boo", "OwnershipConveyed_zid37_boo", "UID_zid38_u32", "GID_zid39_u32", "OwnershipSession_zid40_u64", "IgnoreTimes_zid41_boo", "GiverIgnorePathsRegex_zid42_str", "", ""}
 
-var unmarshalMsgFieldSkip16zgensym_5b8048e47f8e3c5c_17 = []bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true}
+var unmarshalMsgFieldSkip16zgensym_5b8048e47f8e3c5c_17 = []bool{false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, true}
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *RequestToSyncPath) Msgsize() (s int) {
@@ -2933,7 +2968,7 @@ func (z *RequestToSyncPath) Msgsize() (s int) {
 	} else {
 		s += z.Chunks.Msgsize()
 	}
-	s += 21 + msgp.BoolSize + 21 + msgp.BoolSize + 27 + msgp.BoolSize + 27 + msgp.BoolSize + 27 + msgp.BoolSize + 27 + msgp.BoolSize + 23 + msgp.StringPrefixSize + len(z.TakerTempDir) + 27 + msgp.StringPrefixSize + len(z.TopTakerDirFinal) + 23 + msgp.TimeSize + 24 + msgp.Int64Size + 24 + msgp.Uint32Size + 25 + msgp.Uint32Size + 29 + msgp.StringPrefixSize + len(z.GiverSymLinkTarget) + 17 + msgp.BoolSize + 28 + msgp.BoolSize + 14 + msgp.Uint32Size + 14 + msgp.Uint32Size + 27 + msgp.Uint64Size + 22 + msgp.BoolSize
+	s += 21 + msgp.BoolSize + 21 + msgp.BoolSize + 27 + msgp.BoolSize + 27 + msgp.BoolSize + 27 + msgp.BoolSize + 27 + msgp.BoolSize + 23 + msgp.StringPrefixSize + len(z.TakerTempDir) + 27 + msgp.StringPrefixSize + len(z.TopTakerDirFinal) + 23 + msgp.TimeSize + 24 + msgp.Int64Size + 24 + msgp.Uint32Size + 25 + msgp.Uint32Size + 29 + msgp.StringPrefixSize + len(z.GiverSymLinkTarget) + 17 + msgp.BoolSize + 28 + msgp.BoolSize + 14 + msgp.Uint32Size + 14 + msgp.Uint32Size + 27 + msgp.Uint64Size + 22 + msgp.BoolSize + 32 + msgp.StringPrefixSize + len(z.GiverIgnorePathsRegex)
 	return
 }
 func (z *RequestToSyncPath) Gstring() (r string) {
@@ -2980,6 +3015,7 @@ func (z *RequestToSyncPath) Gstring() (r string) {
 	r += fmt.Sprintf("                    GID: %v,\n", z.GID)
 	r += fmt.Sprintf("       OwnershipSession: %v,\n", z.OwnershipSession)
 	r += fmt.Sprintf("            IgnoreTimes: %v,\n", z.IgnoreTimes)
+	r += fmt.Sprintf("  GiverIgnorePathsRegex: \"%v\",\n", z.GiverIgnorePathsRegex)
 	r += "}\n"
 	return
 }
