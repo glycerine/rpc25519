@@ -448,6 +448,14 @@ type RequestToSyncPath struct {
 	// differ are sent. (rsync calls this --ignore-times.)
 	IgnoreTimes bool `zid:"41"`
 
+	// GiverIgnorePathsRegex, when not empty, is a Go regular
+	// expression; in a directory sync, paths that match it are
+	// not sent by the giver (e.g. a database's lock file, which
+	// should not make the taker's copy look locked). It is matched,
+	// unanchored, against each path relative to the synced directory,
+	// with '/' separators, e.g. `(^|/)LOCK$`. A matching directory
+	// excludes everything under it. The taker does not delete its own
+	// copies of matching paths. Empty means nothing is ignored.
 	GiverIgnorePathsRegex string `zid:"42"`
 }
 

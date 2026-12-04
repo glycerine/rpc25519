@@ -457,10 +457,17 @@ func (s *SyncService) DirTaker(ctx0 context.Context, ckt *rpc.Circuit, myPeer *r
 						}
 					} else {
 
+						// the giver did not list paths it was told to
+						// ignore; leave the taker's own copies alone too.
+						ignorer, err := newPathIgnorer(reqDir.SR.GiverIgnorePathsRegex)
+						panicOn(err)
 						for path, file := range takerCatalog.GetMapReset() {
 							if path == "" {
 								// ignore root of taker dir; although maybe
 								// we want to set mod-time/mode?
+								continue
+							}
+							if ignorer.ignored(file.Path) {
 								continue
 							}
 							path = filepath.Join(reqDir.TopTakerDirFinal,

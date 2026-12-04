@@ -397,9 +397,13 @@ type DirSummary struct {
 	NumBytes int64 `zid:"1"`
 }
 
+// ScanDirTreeOnePass leaves out paths matching
+// giverIgnorePathsRegex (see pathIgnorer); when it
+// is empty, nothing is left out.
 func ScanDirTreeOnePass(
 	ctx context.Context,
 	giverRoot string,
+	giverIgnorePathsRegex string,
 
 ) (halt *idem.Halter,
 	packOfFilesCh chan *PackOfFiles,
@@ -410,6 +414,10 @@ func ScanDirTreeOnePass(
 
 	if !dirExists(giverRoot) {
 		return nil, nil, nil, fmt.Errorf("ScanDirTree error: giverRoot not found, or not a directory: '%v'", giverRoot)
+	}
+	ignorer, err := newPathIgnorer(giverIgnorePathsRegex)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	// make sure it ends in "/" or sep.
@@ -465,6 +473,10 @@ func ScanDirTreeOnePass(
 				// corrupting the output of walk on such paths
 				// by trimming them. So don't. I think
 				// paths were just shorter.
+			}
+
+			if ignorer.ignored(f.Path) {
+				continue
 			}
 
 			f.Serial = nextSerial

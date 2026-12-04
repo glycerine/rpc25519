@@ -231,8 +231,15 @@ func (s *SyncService) DirGiver(ctx0 context.Context, ckt *rpc.Circuit, myPeer *r
 				// after getting 23,
 				// send 26
 				// OpRsync_GiverSendsTopDirListing
-				haltDirScan, packOfFilesCh, totalFileCountCh, err := ScanDirTreeOnePass(ctx0, reqDir.GiverDir)
-				panicOn(err)
+				var ignoreRegex string
+				if reqDir.SR != nil {
+					ignoreRegex = reqDir.SR.GiverIgnorePathsRegex
+				}
+				haltDirScan, packOfFilesCh, totalFileCountCh, err := ScanDirTreeOnePass(ctx0, reqDir.GiverDir, ignoreRegex)
+				if err != nil {
+					err0 = err
+					return
+				}
 				defer haltDirScan.ReqStop.Close()
 				var dirsum *DirSummary
 
