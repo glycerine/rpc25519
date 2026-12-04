@@ -17,10 +17,10 @@ package storesync
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +109,12 @@ func Listen(srv *rpc.Server, service string, gate *Gate) error {
 // files are rewritten in place: two of them can differ and still agree in
 // size and modification time.
 func Push(ctx context.Context, srv *rpc.Server, baseServerName, localService, remoteService, addr, from, to string) (int64, error) {
+	return push(ctx, srv, baseServerName, localService, remoteService, addr, from, to, "")
+}
+
+// push is Push, leaving out the paths under from that match the Go regular
+// expression ignore (jsync's GiverIgnorePathsRegex); none if it is empty.
+func push(ctx context.Context, srv *rpc.Server, baseServerName, localService, remoteService, addr, from, to, ignore string) (int64, error) {
 	endpoint, err := url.Parse(addr)
 	if err != nil || endpoint.Host == "" {
 		return 0, errors.New("invalid address for a store directory push")
@@ -142,6 +148,7 @@ func Push(ctx context.Context, srv *rpc.Server, baseServerName, localService, re
 	req := &jsync.RequestToSyncPath{
 		GiverPath: from, TakerPath: to, GiverIsDir: true, TakerIsDir: true, RemoteTakes: true,
 		IgnoreTimes:             true,
+		GiverIgnorePathsRegex:   ignore,
 		Done:                    idem.NewIdemCloseChan(),
 		ToRemotePeerServiceName: remoteService,
 		ToRemoteNetAddr:         cli.RemoteAddr(),
@@ -173,11 +180,16 @@ func Push(ctx context.Context, srv *rpc.Server, baseServerName, localService, re
 	}
 }
 
-// isLockFile reports whether the file at path is a lock file: one whose name
-// ends in .lock, in either case. A store directory holds two, the data
-// plane's own (hermes.lock, zeusdb.lock) and YogaDB's FLEXDB.LOCK.
+// lockFileRegex matches a lock file: one whose name ends in .lock, in
+// either case. A store directory holds two, the data plane's own
+// (hermes.lock, zeusdb.lock) and YogaDB's FLEXDB.LOCK.
+const lockFileRegex = `(?i)\.lock$`
+
+var lockFile = regexp.MustCompile(lockFileRegex)
+
+// isLockFile reports whether the file at path is a lock file (lockFileRegex).
 func isLockFile(path string) bool {
-	return strings.EqualFold(filepath.Ext(path), ".lock")
+	return lockFile.MatchString(path)
 }
 
 // PushStore sends a store directory as Push does, without its lock files
@@ -190,31 +202,13 @@ func isLockFile(path string) bool {
 // every file it pushes. A member that pushed its lock file would go on
 // without the lock, and a second process could open its store.
 //
-// So the push reads a directory beside the store that has a second name for
-// each of the store's files but those (viewFile). The store is not written
-// to while it is pushed; its giver has closed its database. The node that is
-// given the directory puts a lock file of its own there.
+// So jsync is told to leave the lock files out (GiverIgnorePathsRegex): the
+// giver does not list them, so it never opens them, and the taker keeps its
+// own. The store is not written to while it is pushed; its giver has closed
+// its database. The node that is given the directory puts a lock file of its
+// own there.
 func PushStore(ctx context.Context, srv *rpc.Server, baseServerName, localService, remoteService, addr, from, to string) (int64, error) {
-	from = filepath.Clean(from)
-	view := from + snapshotMark + rpc.NewCryRandSuffix()
-	if err := os.Mkdir(view, 0700); err != nil {
-		return 0, err
-	}
-	defer os.RemoveAll(view)
-	canClone := true
-	err := eachFile(from, func(rel string, info fs.FileInfo) error {
-		switch {
-		case info.IsDir():
-			return os.Mkdir(filepath.Join(view, rel), 0700)
-		case isLockFile(rel):
-			return nil
-		}
-		return viewFile(filepath.Join(from, rel), filepath.Join(view, rel), info.Mode().Perm(), &canClone)
-	})
-	if err != nil {
-		return 0, err
-	}
-	return Push(ctx, srv, baseServerName, localService, remoteService, addr, view, to)
+	return push(ctx, srv, baseServerName, localService, remoteService, addr, filepath.Clean(from), to, lockFileRegex)
 }
 
 // A push must never write into the taker's store. jsync replaces a
