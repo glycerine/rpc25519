@@ -11,21 +11,21 @@ func init() {
 	pf := &zygo.RegisteredType{GenDefMap: true, Factory: func(env *zygo.Zlisp, h *zygo.SexpHash) (interface{}, error) {
 		return NewConfig(), nil
 	}}
-	gsr.RegisterUserdef(pf, true, "rpc25519_Config")
+	gsr.RegisterUserdef(pf, true, "rpc_Config")
 }
 
 func (c *Config) SexpString(ps *zygo.PrintState) (r string) {
-	return fmt.Sprintf("(rpc25519_Config\n%v)", c.StringBody())
+	return fmt.Sprintf("(rpc_Config\n%v)", c.StringBody())
 }
 
 func (c *Config) ShortSexpString(ps *zygo.PrintState) (r string) {
-	return fmt.Sprintf("(rpc25519_Config\n%v)", c.ShortStringBody())
+	return fmt.Sprintf("(rpc_Config\n%v)", c.ShortStringBody())
 }
 
 // need only be called once before load/SexpString is used.
 func RegisterConfigZygoConstructor(env *zygo.Zlisp) {
 	if env != nil {
-		env.AddFunction("rpc25519_Config", rpcConfigZygoFunction)
+		env.AddFunction("rpc_Config", rpcConfigZygoFunction)
 	}
 	return
 }
