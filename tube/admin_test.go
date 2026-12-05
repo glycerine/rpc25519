@@ -84,7 +84,7 @@ NoBackgroundConnect: true,
  BatchAccumulateDur: (dur "100ms"),
     TupDefaultTable: "hermes",
           Node2Addr: (hash "barney":":7001", "doug":":7004", "frank":":7002", "wilma":":7003"),
-             RpcCfg: (rpc25519_Config
+             RpcCfg: (rpc_Config
     SimnetGOMAXPROCS: 0,
  LimitedServiceNames: ["singleton"],
    LimitedServiceMax: [1],
@@ -144,7 +144,7 @@ defaultCfg =
           Node2Addr: (hash),
 NoBackgroundConnect: false,
  BatchAccumulateDur: (dur "100ms"),
-             RpcCfg: (rpc25519_Config
+             RpcCfg: (rpc_Config
        QuietTestMode: true,
           ServerAddr: "127.0.0.1:0",
       ClientHostPort: "",
