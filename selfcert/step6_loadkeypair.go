@@ -94,6 +94,15 @@ func LoadNodeTLSConfigProtected(isServer bool, caCertPath, clientCertPath, priva
 			tls.TLS_CHACHA20_POLY1305_SHA256,
 		},
 		MinVersion: tls.VersionTLS13,
+
+		// Require the hybrid post-quantum key exchange
+		// (ECDH P-384 + ML-KEM-1024) explicitly, rather than relying
+		// on the Go default. Peers that cannot do SecP384r1MLKEM1024
+		// (e.g. built with Go < 1.26) will fail the handshake.
+		// This is independent of the Ed25519 certificates, which
+		// only sign the handshake.
+		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+
 		ClientAuth: tls.RequireAndVerifyClientCert,
 
 		Certificates: []tls.Certificate{pair},
